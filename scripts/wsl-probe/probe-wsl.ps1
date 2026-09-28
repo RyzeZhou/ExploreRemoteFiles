@@ -1,0 +1,349 @@
+# probe-wsl.ps1 - decide which channel ERF should use for a "local WSL" site.
+#
+# Three candidates are measured side by side:
+#   A) \\wsl$  (9P over VMBus)     - zero deploy. Open question: does Windows expose real POSIX metadata?
+#   B) AF_HYPERV / AF_VSOCK       - custom protocol on the VM bus. Capability probe only (no agent yet).
+#   C) wsl.exe + stdio            - cost per call, and whether a resident agent is required.
+#
+# ASCII only on purpose: PowerShell 5.1 decodes BOM-less files as ANSI, and non-ASCII
+# comments have eaten code lines in this repo before (see src-setup/build-inno.ps1).
+#
+# Run this ON THE WINDOWS HOST (the machine where WSL actually lives), not inside a VM
+# that reaches WSL over a forwarded TCP port - there the whole question is moot.
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File probe-wsl.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File probe-wsl.ps1 -Distro Ubuntu -FileCount 2000
+#
+# It writes a Markdown report next to the script (wsl-probe-<stamp>.md) and cleans up
+# everything it created inside WSL. It never touches existing files.
+
+param(
+    [string]$Distro = '',
+    [int]$FileCount = 1000,
+    [int]$BigFileMB = 64,
+    [string]$OutFile = ''
+)
+
+$ErrorActionPreference = 'Continue'
+$env:WSL_UTF8 = '1'   # make wsl.exe emit UTF-8 instead of UTF-16 (otherwise PS mangles it)
+
+$results = New-Object System.Collections.ArrayList
+$notes   = New-Object System.Collections.ArrayList
+$stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
+if (-not $OutFile) { $OutFile = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) ("wsl-probe-$stamp.md") }
+
+function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
+function Section([string]$title) { Say ''; Say ("=== " + $title + " ===") 'Cyan' }
+function Record([string]$name, $value) {
+    $v = if ($null -eq $value) { '' } else { [string]$value }
+    [void]$results.Add([pscustomobject]@{ Probe = $name; Result = $v })
+    Say ("  [=] " + $name.PadRight(46) + " : " + $v) 'White'
+}
+function Note([string]$text) {
+    [void]$notes.Add($text)
+    Say ("  [!] " + $text) 'Yellow'
+}
+function Try-Run([scriptblock]$block) {
+    try { return & $block } catch { return $null }
+}
+function Measure-Ms([scriptblock]$block) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { & $block | Out-Null } catch { }
+    $sw.Stop()
+    return [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+}
+function Median-Ms([scriptblock]$block, [int]$runs = 5) {
+    $samples = @()
+    for ($i = 0; $i -lt $runs; $i++) { $samples += (Measure-Ms $block) }
+    $sorted = $samples | Sort-Object
+    return [math]::Round($sorted[[int][math]::Floor($sorted.Count / 2)], 1)
+}
+# wsl.exe writes UTF-16LE to stdout, and PowerShell decodes external output with the
+# console code page - so the help/error text comes back as mojibake. WSL_UTF8=1 is NOT
+# honoured by every build (measured: ignored on Win10 19045). Switch the decoder around
+# the call instead, and restore it afterwards.
+function Invoke-WslRaw([string[]]$wslArgs) {
+    $prev = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
+        return (& wsl.exe @wslArgs 2>&1)
+    } finally {
+        [Console]::OutputEncoding = $prev
+    }
+}
+function Wsl([string]$distro, [string[]]$wslArgs) {
+    if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $wslArgs)) }
+    return (Invoke-WslRaw (@('--') + $wslArgs))
+}
+# An illegal path throws a parameter-binding error that -ErrorAction cannot suppress and
+# try/catch does not reliably intercept - so validate the string before touching the FS.
+function Test-PathSafe([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p)) { return $false }
+    if ($p -match '[<>:"|?*]') { return $false }
+    try { return (Test-Path -LiteralPath $p -ErrorAction Stop) } catch { return $false }
+}
+# Defined up here on purpose: PowerShell resolves functions at call time in file order,
+# and this one is called from the early-exit branch before the rest of the script runs.
+function Write-Report {
+    $lines = New-Object System.Collections.ArrayList
+    [void]$lines.Add('# WSL channel probe - ERF')
+    [void]$lines.Add('')
+    [void]$lines.Add('Generated: ' + (Get-Date))
+    [void]$lines.Add('')
+    [void]$lines.Add('| Probe | Result |')
+    [void]$lines.Add('|---|---|')
+    foreach ($r in $results) {
+        $v = ($r.Result -replace '\|', '\|')
+        [void]$lines.Add('| ' + $r.Probe + ' | ' + $v + ' |')
+    }
+    if ($notes.Count -gt 0) {
+        [void]$lines.Add('')
+        [void]$lines.Add('## Notes')
+        [void]$lines.Add('')
+        foreach ($n in $notes) { [void]$lines.Add('- ' + $n) }
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($OutFile, $lines, $utf8)
+    Say ''
+    Say ('Report written: ' + $OutFile) 'Green'
+}
+
+Say ("ERF WSL channel probe - " + (Get-Date)) 'Green'
+
+# ---------------------------------------------------------------- 0. environment
+Section '0. Environment'
+
+$os = Try-Run { Get-CimInstance Win32_OperatingSystem }
+if ($os) {
+    Record 'Windows' ($os.Caption + ' (build ' + $os.BuildNumber + ')')
+} else {
+    Record 'Windows' ($env:OS + ' ' + [Environment]::OSVersion.Version)
+}
+
+$wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+if (-not $wslCmd) {
+    Record 'wsl.exe' 'NOT FOUND - this is not a machine with WSL'
+    Note 'wsl.exe is missing. Run this on the Windows host that actually runs WSL.'
+} else {
+    Record 'wsl.exe' $wslCmd.Source
+}
+
+$psv = $PSVersionTable.PSVersion.ToString()
+Record 'PowerShell' $psv
+Record 'CLR' ($PSVersionTable.CLRVersion)
+$dotnetMajor = 0
+try { $dotnetMajor = [Environment]::Version.Major } catch { }
+Record '.NET major' $dotnetMajor
+if ($dotnetMajor -lt 7) {
+    Note 'File.GetUnixFileMode needs .NET 7+. This shell cannot test it; use UnixModeProbe (see README) or PowerShell 7.'
+}
+
+if ($wslCmd) {
+    $ver = (Try-Run { (Invoke-WslRaw @('--version')) -join ' / ' })
+    Record 'wsl --version' $ver
+
+    $list = (Try-Run { (Invoke-WslRaw @('-l', '-v')) -join ' / ' })
+    Record 'wsl -l -v' $list
+
+    $status = (Try-Run { (Invoke-WslRaw @('--status')) -join ' / ' })
+    Record 'wsl --status' $status
+
+    if (-not $Distro) {
+        # Pick the default distro from "wsl -l -q". A distro name is a simple identifier;
+        # anything else means wsl.exe printed help or "no distros installed", which must NOT
+        # be mistaken for a name - an earlier run did exactly that and built an illegal UNC.
+        $q = Try-Run { Invoke-WslRaw @('-l', '-q') }
+        foreach ($line in @($q)) {
+            $t = ([string]$line) -replace "`0", ''
+            $t = $t.Trim()
+            if ($t -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $Distro = $t; break }
+        }
+    }
+    Record 'Distro under test' $(if ($Distro) { $Distro } else { '<none found>' })
+    if (-not $Distro) {
+        Note 'No usable WSL distro here. Either WSL is not installed, or it has no distro yet.'
+    }
+}
+
+if (-not $wslCmd -or -not $Distro) {
+    Say ''
+    Say 'No usable WSL distro found - stopping here.' 'Red'
+    Write-Report
+    return
+}
+
+# ---------------------------------------------------------------- 1. test data
+Section '1. Prepare test data (inside WSL, then cleaned up at the end)'
+
+$probeDir  = '/tmp/erf-wsl-probe-' + $stamp
+$mk = Wsl $Distro @('-e', 'bash', '-lc', "mkdir -p $probeDir/small && cd $probeDir/small && for i in `$(seq 1 $FileCount); do : > f`$i.txt; done && dd if=/dev/urandom of=$probeDir/big.bin bs=1M count=$BigFileMB status=none && ln -sf f1.txt $probeDir/small/link.txt && stat -c '%a %U %G' $probeDir/small/f1.txt")
+Record 'probe dir' $probeDir
+Record 'created sample (small dir + big file + symlink)' (($mk | Out-String).Trim() -replace "`r?`n", ' | ')
+
+# UNC forms. Both spellings exist; Win11 prefers wsl.localhost.
+$uncDollar = '\\wsl$\' + $Distro + ($probeDir -replace '/', '\')
+$uncLocal  = '\\wsl.localhost\' + $Distro + ($probeDir -replace '/', '\')
+Record 'UNC (wsl$)' $uncDollar
+Record 'UNC (wsl.localhost)' $uncLocal
+
+$unc = ''
+foreach ($candidate in @($uncDollar, $uncLocal)) {
+    if (Test-PathSafe $candidate) { $unc = $candidate; break }
+}
+Record 'UNC reachable' $(if ($unc) { $unc } else { 'NEITHER - \\wsl$ is not accessible from this account' })
+if (-not $unc) { Note 'Neither \\wsl$ nor \\wsl.localhost resolved. Path A is out until this works.' }
+
+# ---------------------------------------------------------------- 2. path A: 9P
+Section '2. Path A - \\wsl$ (9P)'
+
+if ($unc) {
+    $uncSmall = Join-Path $unc 'small'
+
+    $aList = Median-Ms { Get-ChildItem -LiteralPath $uncSmall -Force } 5
+    Record 'A: list small dir (ms, median of 5)' $aList
+
+    $aStat = Median-Ms { Get-Item -LiteralPath (Join-Path $uncSmall 'f1.txt') -Force } 5
+    Record 'A: stat one file (ms, median of 5)' $aStat
+
+    # metadata: what does Windows think the permissions are?
+    $acl = Try-Run { (Get-Acl -LiteralPath (Join-Path $uncSmall 'f1.txt')).AccessToString }
+    Record 'A: Get-Acl on a 0644 file' (($acl | Out-String).Trim() -replace "`r?`n", ' ; ')
+    Note 'If that ACL is just "owner full control" for everything, the Unix mode was NOT mapped through.'
+
+    # owner as Windows sees it
+    $owner = Try-Run { (Get-Acl -LiteralPath (Join-Path $uncSmall 'f1.txt')).Owner }
+    Record 'A: Owner' $owner
+
+    # symlink
+    $link = Try-Run { Get-Item -LiteralPath (Join-Path $uncSmall 'link.txt') -Force }
+    if ($link) {
+        Record 'A: symlink LinkType' $link.LinkType
+        Record 'A: symlink Target' ($link.Target -join ',')
+    } else {
+        Record 'A: symlink' 'could not read it'
+    }
+
+    # real Unix mode for comparison
+    $truth = Wsl $Distro @('-e', 'bash', '-lc', "stat -c '%a %U %G' $probeDir/small/f1.txt")
+    Record 'TRUTH: wsl stat f1.txt (mode owner group)' (($truth | Out-String).Trim())
+    Record 'TRUTH: wsl stat link.txt' (((Wsl $Distro @('-e', 'bash', '-lc', "stat -c '%a %U %G' $probeDir/small/link.txt")) | Out-String).Trim())
+
+    # ---- the decisive test -------------------------------------------------
+    # File.GetUnixFileMode exists from .NET 7 (PowerShell 7.3+). Its documented Windows
+    # semantics are "Unix file modes over SMB" - whether the 9P layer behind \\wsl$
+    # honours it decides which design path C takes. On a .NET Framework shell this
+    # simply cannot be tested, which is why the CLR version is reported up top.
+    $modeApi = $null
+    try { $modeApi = [System.IO.File].GetMethod('GetUnixFileMode', [type[]]@([string])) } catch { }
+    if ($modeApi) {
+        $mode = Try-Run { [System.IO.File]::GetUnixFileMode((Join-Path $uncSmall 'f1.txt')).ToString() }
+        Record 'A: File.GetUnixFileMode(f1.txt)' $(if ($mode) { $mode } else { 'threw' })
+        Note 'Compare with TRUTH. If this disagrees or threw, the 9P layer does not surface Unix modes and path A alone is not enough.'
+    } else {
+        Record 'A: File.GetUnixFileMode' 'unavailable (this shell is .NET < 7) - rerun with PowerShell 7.3+'
+        Note 'Run this same script under pwsh 7.3+ to settle the metadata question.'
+    }
+
+    # big file read throughput
+    $bigUnc = Join-Path $unc 'big.bin'
+    $swA = [System.Diagnostics.Stopwatch]::StartNew()
+    $bytesA = 0
+    try {
+        $fs = [System.IO.File]::OpenRead($bigUnc)
+        $buf = New-Object byte[] (1MB)
+        while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) { $bytesA += $n }
+        $fs.Close()
+    } catch { }
+    $swA.Stop()
+    if ($bytesA -gt 0) {
+        $mbpsA = [math]::Round(($bytesA / 1MB) / $swA.Elapsed.TotalSeconds, 1)
+        Record 'A: read big file' ("$([math]::Round($bytesA/1MB,1)) MB in $([math]::Round($swA.Elapsed.TotalSeconds,2)) s = $mbpsA MB/s")
+    } else {
+        Record 'A: read big file' 'FAILED'
+    }
+} else {
+    Record 'A: all tests' 'skipped (no UNC path)'
+}
+
+# ---------------------------------------------------------------- 3. path C: wsl.exe
+Section '3. Path C - wsl.exe subprocess cost'
+
+$cold = Measure-Ms { & wsl.exe -d $Distro -- true }
+Record 'C: wsl.exe -- true (cold, ms)' $cold
+
+$warm = Median-Ms { & wsl.exe -d $Distro -- true } 5
+Record 'C: wsl.exe -- true (ms, median of 5)' $warm
+Note 'This is the per-call floor. If it is tens of ms, ERF must keep a resident agent instead of spawning one per operation.'
+
+$statMs = Median-Ms { & wsl.exe -d $Distro -- stat -c '%a %U %G %s' "$probeDir/small/f1.txt" } 5
+Record 'C: wsl.exe -- stat (ms, median of 5)' $statMs
+
+$lsMs = Median-Ms { & wsl.exe -d $Distro -- ls -la "$probeDir/small" } 5
+Record 'C: wsl.exe -- ls -la small dir (ms, median of 5)' $lsMs
+
+# throughput through the stdio pipe
+$swC = [System.Diagnostics.Stopwatch]::StartNew()
+$bytesC = 0
+try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'wsl.exe'
+    $psi.Arguments = "-d $Distro -- cat $probeDir/big.bin"
+    $psi.RedirectStandardOutput = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stream = $p.StandardOutput.BaseStream
+    $buf = New-Object byte[] (1MB)
+    while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) { $bytesC += $n }
+    $p.WaitForExit()
+} catch { }
+$swC.Stop()
+if ($bytesC -gt 0) {
+    $mbpsC = [math]::Round(($bytesC / 1MB) / $swC.Elapsed.TotalSeconds, 1)
+    Record 'C: pipe big file' ("$([math]::Round($bytesC/1MB,1)) MB in $([math]::Round($swC.Elapsed.TotalSeconds,2)) s = $mbpsC MB/s")
+} else {
+    Record 'C: pipe big file' 'FAILED'
+}
+
+# ---------------------------------------------------------------- 4. path B: vsock
+Section '4. Path B - AF_HYPERV / AF_VSOCK capability'
+
+$vsockMod = Wsl $Distro @('-e', 'bash', '-lc', "lsmod 2>/dev/null | grep -i vsock || echo 'no vsock module listed'")
+Record 'B: Linux vsock module' (($vsockMod | Out-String).Trim() -replace "`r?`n", ' | ')
+
+$vsockDev = Wsl $Distro @('-e', 'bash', '-lc', "ls -l /dev/vsock 2>/dev/null || echo 'no /dev/vsock'")
+Record 'B: /dev/vsock' (($vsockDev | Out-String).Trim())
+
+$socat = Wsl $Distro @('-e', 'bash', '-lc', "command -v socat || command -v nc || echo 'neither socat nor nc'")
+Record 'B: socat/nc present' (($socat | Out-String).Trim() -replace "`r?`n", ' | ')
+
+$pid1 = Wsl $Distro @('-e', 'bash', '-lc', "cat /proc/1/comm 2>/dev/null; echo '---'; ps -p 1 -o comm= 2>/dev/null")
+Record 'B: PID 1 (init)' (($pid1 | Out-String).Trim() -replace "`r?`n", ' | ')
+
+Note 'Path B needs a listening AF_VSOCK port inside WSL and an AF_HYPERV client on Windows.'
+Note 'This probe only checks capability. A real test requires writing the agent + client.'
+
+# ---------------------------------------------------------------- 5. sanity checks
+Section '5. Cross-checks worth knowing before choosing'
+
+# Does a plain Windows file API see anything Unix-ish on \\wsl$?
+if ($unc) {
+    $attr = Try-Run { (Get-Item -LiteralPath (Join-Path $unc 'small\f1.txt') -Force).Attributes }
+    Record 'A: FileAttributes' $attr
+    $created = Try-Run { (Get-Item -LiteralPath (Join-Path $unc 'small\f1.txt') -Force).CreationTime }
+    Record 'A: CreationTime' $created
+}
+
+# Can we ask WSL for metadata cheaply in batch (one call for the whole directory)?
+$batch = Wsl $Distro @('-e', 'bash', '-lc', "cd $probeDir/small && stat -c '%a|%U|%G|%s|%n' * | head -3")
+Record 'C: single-call batch stat (first 3 lines)' (($batch | Out-String).Trim() -replace "`r?`n", ' /// ')
+Note 'If one call can return the whole directory with metadata, path C becomes one round trip per directory - that is the design to aim for.'
+
+# ---------------------------------------------------------------- cleanup
+Section '6. Cleanup'
+$rm = Wsl $Distro @('-e', 'bash', '-lc', "rm -rf $probeDir && echo removed")
+Record 'cleanup' (($rm | Out-String).Trim())
+
+# ---------------------------------------------------------------- report
+Write-Report
+Say ''
+Say 'Hand this report back and the channel decision can be made from data.' 'Green'
