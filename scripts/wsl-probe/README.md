@@ -56,7 +56,7 @@ ERF 的核心卖点是 `rwxr-xr-x` / owner / group / chmod。9P 的 `stat` 消�
 ## 实测记录（2026-09-28，开发机 VM）
 
 在**没有 WSL** 的环境（`wsl.exe` 存在但无发行版）验证脚本的健壮性，
-顺带修掉三个实测暴露的真问题：
+顺带修掉四个实测暴露的真问题 —— 其中第 4 个最隐蔽，是**我自己实现错了**：
 
 1. **`WSL_UTF8=1` 在 Win10 19045 上不生效** —— 输出仍是 UTF-16LE，中文全是乱码。
    改为临时切换 `[Console]::OutputEncoding` 再调用，中文帮助文本立刻可读。
@@ -65,3 +65,19 @@ ERF 的核心卖点是 `rwxr-xr-x` / owner / group / chmod。9P 的 `stat` 消�
 3. **`Test-Path` 对非法路径抛的是参数绑定错误** —— `-ErrorAction` 压不住，
    外面的 `try/catch` 也不可靠（实测错误照样打到 stderr）。
    新增 `Test-PathSafe`：先校验非法字符，再碰文件系统。
+4. **`wsl.exe` 一个名字两副面孔，两种输出编码** —— 这才是"修完还乱码"的真凶：
+   - **管理类命令**（`--list` / `--status` / `--version` / `--help`）由 wsl.exe 自己打印，**UTF-16LE**
+   - **`wsl -d X -- <命令>`** 把 Linux 子进程的字节**原样透传**，那些是 **UTF-8**
+
+   PowerShell 用 `[Console]::OutputEncoding` **一个设置**解码外部输出，
+   所以一刀切必然弄坏其中一种。现在按调用类型分别选解码器（`WslRaw` = UTF-16，`Wsl` = UTF-8）。
+
+   实测证据（同一段 UTF-8 中文，只换解码器）：
+
+   ```
+   按 GBK/936 解码  ->  zhongwen-ceshi 涓枃娴嬭瘯 ABC    （乱码）
+   按 UTF-8 解码    ->  zhongwen-ceshi 中文测试 ABC     （正确）
+   ```
+
+> **给将来的自己**：PS 里读外部程序的输出，先问一句"这个程序的 stdout 到底是谁写的"。
+> 程序自己写的是它自己的编码，程序转发子进程的是子进程的编码 —— **同一个 exe 可以两种都是**。

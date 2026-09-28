@@ -58,19 +58,28 @@ function Median-Ms([scriptblock]$block, [int]$runs = 5) {
     $sorted = $samples | Sort-Object
     return [math]::Round($sorted[[int][math]::Floor($sorted.Count / 2)], 1)
 }
-# wsl.exe writes UTF-16LE to stdout, and PowerShell decodes external output with the
-# console code page - so the help/error text comes back as mojibake. WSL_UTF8=1 is NOT
-# honoured by every build (measured: ignored on Win10 19045). Switch the decoder around
-# the call instead, and restore it afterwards.
-function Invoke-WslRaw([string[]]$wslArgs) {
+# wsl.exe is two things wearing one name, and the two do NOT share an output encoding:
+#   * management commands (--list / --status / --version / --help) are printed by wsl.exe
+#     itself, as UTF-16LE;
+#   * "wsl -d X -- <cmd>" passes the Linux child process's bytes through verbatim, and
+#     those are UTF-8.
+# PowerShell decodes external output with [Console]::OutputEncoding, so one setting for
+# both mangles one of them - decoding exec output as UTF-16 was measured to be exactly
+# the mojibake seen in the field. Pick the decoder per call.
+# (WSL_UTF8=1 is not honoured here: measured ignored on Win10 19045.)
+function Invoke-WslRaw([string[]]$wslArgs, [switch]$Utf16) {
     $prev = [Console]::OutputEncoding
     try {
-        [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
+        if ($Utf16) { [Console]::OutputEncoding = [System.Text.Encoding]::Unicode }
+        else        { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
         return (& wsl.exe @wslArgs 2>&1)
     } finally {
         [Console]::OutputEncoding = $prev
     }
 }
+# Management output is UTF-16LE.
+function WslRaw([string[]]$wslArgs) { return (Invoke-WslRaw -wslArgs $wslArgs -Utf16) }
+# Running a Linux command: the child's UTF-8 bytes come straight through.
 function Wsl([string]$distro, [string[]]$wslArgs) {
     if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $wslArgs)) }
     return (Invoke-WslRaw (@('--') + $wslArgs))
@@ -139,20 +148,20 @@ if ($dotnetMajor -lt 7) {
 }
 
 if ($wslCmd) {
-    $ver = (Try-Run { (Invoke-WslRaw @('--version')) -join ' / ' })
+    $ver = (Try-Run { (WslRaw @('--version')) -join ' / ' })
     Record 'wsl --version' $ver
 
-    $list = (Try-Run { (Invoke-WslRaw @('-l', '-v')) -join ' / ' })
+    $list = (Try-Run { (WslRaw @('-l', '-v')) -join ' / ' })
     Record 'wsl -l -v' $list
 
-    $status = (Try-Run { (Invoke-WslRaw @('--status')) -join ' / ' })
+    $status = (Try-Run { (WslRaw @('--status')) -join ' / ' })
     Record 'wsl --status' $status
 
     if (-not $Distro) {
         # Pick the default distro from "wsl -l -q". A distro name is a simple identifier;
         # anything else means wsl.exe printed help or "no distros installed", which must NOT
         # be mistaken for a name - an earlier run did exactly that and built an illegal UNC.
-        $q = Try-Run { Invoke-WslRaw @('-l', '-q') }
+        $q = Try-Run { WslRaw @('-l', '-q') }
         foreach ($line in @($q)) {
             $t = ([string]$line) -replace "`0", ''
             $t = $t.Trim()
