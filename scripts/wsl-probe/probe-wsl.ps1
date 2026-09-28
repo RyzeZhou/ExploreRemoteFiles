@@ -106,8 +106,14 @@ function Invoke-WslRaw([string[]]$wslArgs) {
 # byte-level decision, so a WSL version bump cannot silently reintroduce mojibake.
 function WslRaw([string[]]$wslArgs) { return (Invoke-WslRaw $wslArgs) }
 function Wsl([string]$distro, [string[]]$wslArgs) {
-    if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $wslArgs)) }
-    return (Invoke-WslRaw (@('--') + $wslArgs))
+    # "--" already means "everything after this is the Linux command line". A leftover
+    # "-e" (from the older "wsl -e bash -lc ..." spelling) then gets taken as the command
+    # NAME, and bash dies with "- : invalid option" - measured on the host. Strip it here
+    # so both spellings work and no call site has to remember.
+    $a = @($wslArgs)
+    if ($a.Count -gt 0 -and $a[0] -eq '-e') { $a = @($a[1..($a.Count - 1)]) }
+    if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $a)) }
+    return (Invoke-WslRaw (@('--') + $a))
 }
 # An illegal path throws a parameter-binding error that -ErrorAction cannot suppress and
 # try/catch does not reliably intercept - so validate the string before touching the FS.
@@ -239,12 +245,25 @@ $uncLocal  = '\\wsl.localhost\' + $Distro + ($probeDir -replace '/', '\')
 Record 'UNC (wsl$)' $uncDollar
 Record 'UNC (wsl.localhost)' $uncLocal
 
+# Reachability must be probed on a path that ALWAYS exists. Testing the probe directory
+# (created a moment earlier) reports "unreachable" for the wrong reason when the sample
+# setup failed - the host run did exactly that, hiding whether \\wsl$ works at all.
+$uncRoot = ''
 $unc = ''
-foreach ($candidate in @($uncDollar, $uncLocal)) {
-    if (Test-PathSafe $candidate) { $unc = $candidate; break }
+foreach ($cand in @(
+        @{ Root = ('\\wsl$\' + $Distro);          Probe = $uncDollar },
+        @{ Root = ('\\wsl.localhost\' + $Distro); Probe = $uncLocal })) {
+    if (Test-PathSafe $cand.Root) { $uncRoot = $cand.Root; $unc = $cand.Probe; break }
 }
-Record 'UNC reachable' $(if ($unc) { $unc } else { 'NEITHER - \\wsl$ is not accessible from this account' })
-if (-not $unc) { Note 'Neither \\wsl$ nor \\wsl.localhost resolved. Path A is out until this works.' }
+Record 'UNC distro root' $(if ($uncRoot) { $uncRoot } else { 'NEITHER \\wsl$ nor \\wsl.localhost resolves' })
+if (-not $uncRoot) {
+    Note 'Neither \\wsl$ nor \\wsl.localhost resolves for this distro. Path A is out until this works.'
+}
+if ($unc -and -not (Test-PathSafe $unc)) {
+    Record 'UNC probe dir' ($unc + '  <- missing: the sample setup above failed')
+    Note 'The probe directory is not visible over \\wsl$ - fix the sample setup first, then path A can run.'
+    $unc = ''
+}
 
 # ---------------------------------------------------------------- 2. path A: 9P
 Section '2. Path A - \\wsl$ (9P)'
