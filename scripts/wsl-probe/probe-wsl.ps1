@@ -182,17 +182,36 @@ if ($wslCmd) {
     $status = (Try-Run { (WslRaw @('--status')) -join ' / ' })
     Record 'wsl --status' $status
 
-    if (-not $Distro) {
-        # Pick the default distro from "wsl -l -q". A distro name is a simple identifier;
-        # anything else means wsl.exe printed help or "no distros installed", which must NOT
-        # be mistaken for a name - an earlier run did exactly that and built an illegal UNC.
-        $q = Try-Run { WslRaw @('-l', '-q') }
-        foreach ($line in @($q)) {
-            $t = ([string]$line) -replace "`0", ''
-            $t = $t.Trim()
-            if ($t -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $Distro = $t; break }
+    # Collect the installed distros once. A distro name is a simple identifier; anything
+    # else means wsl.exe printed help or "no distros installed", which must NOT be mistaken
+    # for a name - an earlier run did exactly that and built an illegal UNC path.
+    $available = @()
+    foreach ($line in @(Try-Run { WslRaw @('-l', '-q') })) {
+        $t = ([string]$line) -replace "`0", ''
+        $t = $t.Trim()
+        if ($t -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $available += $t }
+    }
+    Record 'Distros installed' $(if ($available.Count) { $available -join ', ' } else { '<none>' })
+
+    # Honour -Distro only if it actually exists. A wrong name used to make EVERY probe fail
+    # with WSL_E_DISTRO_NOT_FOUND while the run still looked like it was working (it printed
+    # "report written" at the end) - and the whole point of this script is to come back with
+    # DATA. So resolve, fall back to the default, and say what happened.
+    if ($Distro) {
+        $resolved = $available | Where-Object { $_ -eq $Distro } | Select-Object -First 1
+        if (-not $resolved) {
+            $resolved = $available | Where-Object { $_ -like ($Distro + '*') } | Select-Object -First 1
+        }
+        if ($resolved) {
+            if ($resolved -ne $Distro) { Note ("-Distro '" + $Distro + "' resolved to '" + $resolved + "'.") }
+            $Distro = $resolved
+        } else {
+            Note ("-Distro '" + $Distro + "' is not installed here. Falling back to the default distro.")
+            $Distro = ''
         }
     }
+    if (-not $Distro -and $available.Count -gt 0) { $Distro = $available[0] }
+
     Record 'Distro under test' $(if ($Distro) { $Distro } else { '<none found>' })
     if (-not $Distro) {
         Note 'No usable WSL distro here. Either WSL is not installed, or it has no distro yet.'

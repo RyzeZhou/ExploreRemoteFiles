@@ -8,15 +8,16 @@
 ## 怎么跑
 
 ```powershell
-# 推荐 PowerShell 7.3+（原因见下方「元数据那一问」）
-pwsh -NoProfile -ExecutionPolicy Bypass -File probe-wsl.ps1 -Distro Ubuntu-22.04
+# 推荐 PowerShell 7.3+（原因见下方「元数据那一问」）。
+# 不用传 -Distro —— 脚本自己取默认发行版，传错了也会自动回退并说明。
+pwsh -NoProfile -ExecutionPolicy Bypass -File probe-wsl.ps1
 
 # 只有 Windows 自带的 5.1 也能跑，但测不了 GetUnixFileMode
 powershell -NoProfile -ExecutionPolicy Bypass -File probe-wsl.ps1
 ```
 
-**发行版名一定要照抄，别照着示例猜** —— 用 `wsl -l -q` 查准名字，
-或者干脆**不传 `-Distro`**，让脚本自己取第一个。
+要指定发行版就传 `-Distro Ubuntu-22.04`（**名字照 `wsl -l -q` 抄**）。
+传了不存在的名字不会再让整轮探测静默失败 —— 脚本会回退到默认发行版并记一条 Note。
 
 参数：`-Distro`、`-FileCount`（默认 1000）、`-BigFileMB`（默认 64）。
 
