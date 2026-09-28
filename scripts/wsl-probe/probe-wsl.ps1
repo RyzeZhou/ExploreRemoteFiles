@@ -115,6 +115,37 @@ function Wsl([string]$distro, [string[]]$wslArgs) {
     if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $a)) }
     return (Invoke-WslRaw (@('--') + $a))
 }
+# Complex scripts must NOT travel on the command line. Measured on the host, with a script
+# that contained "for i in $(seq 1 1000)":
+#     bash: -c: line 2: syntax error near unexpected token `2'
+#     bash: -c: line 2: `2'
+# One command had turned into ~1000 lines: the "$(...)" substitution was executed EARLY,
+# by a shell on the way in, and its output was spliced into the script. Quoting cannot fix
+# that reliably (the quoting was verified correct - a plain argv handoff via
+# ProcessStartInfo to bash.exe reproduced the intended behaviour exactly).
+# So feed the script on stdin instead: "bash -s" is one metacharacter-free argument.
+function Invoke-WslScript([string]$distro, [string]$script) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'wsl.exe'
+    $line = '-- bash -s'
+    if ($distro) { $line = '-d ' + $distro + ' -- bash -s' }
+    $psi.Arguments = $line
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outMs = New-Object System.IO.MemoryStream
+    $errMs = New-Object System.IO.MemoryStream
+    $t1 = $p.StandardOutput.BaseStream.CopyToAsync($outMs)
+    $t2 = $p.StandardError.BaseStream.CopyToAsync($errMs)
+    $p.StandardInput.Write($script)
+    $p.StandardInput.Close()
+    $p.WaitForExit()
+    $t1.Wait(); $t2.Wait()
+    $text = (Decode-WslBytes $outMs.ToArray()) + (Decode-WslBytes $errMs.ToArray())
+    return ($text -split "`r?`n")
+}
 # An illegal path throws a parameter-binding error that -ErrorAction cannot suppress and
 # try/catch does not reliably intercept - so validate the string before touching the FS.
 function Test-PathSafe([string]$p) {
@@ -235,7 +266,19 @@ if (-not $wslCmd -or -not $Distro) {
 Section '1. Prepare test data (inside WSL, then cleaned up at the end)'
 
 $probeDir  = '/tmp/erf-wsl-probe-' + $stamp
-$mk = Wsl $Distro @('-e', 'bash', '-lc', "mkdir -p $probeDir/small && cd $probeDir/small && for i in `$(seq 1 $FileCount); do : > f`$i.txt; done && dd if=/dev/urandom of=$probeDir/big.bin bs=1M count=$BigFileMB status=none && ln -sf f1.txt $probeDir/small/link.txt && stat -c '%a %U %G' $probeDir/small/f1.txt")
+# Single-quoted here-string: PowerShell expands nothing, so "$" stays literal and the
+# shell receives exactly what is written. Placeholders are substituted afterwards.
+$setupScript = @'
+set -e
+mkdir -p __PROBEDIR__/small
+cd __PROBEDIR__/small
+for i in $(seq 1 __FILECOUNT__); do : > f$i.txt; done
+dd if=/dev/urandom of=__PROBEDIR__/big.bin bs=1M count=__BIGMB__ status=none
+ln -sf f1.txt __PROBEDIR__/small/link.txt
+stat -c '%a %U %G' __PROBEDIR__/small/f1.txt
+'@
+$setupScript = $setupScript.Replace('__PROBEDIR__', $probeDir).Replace('__FILECOUNT__', [string]$FileCount).Replace('__BIGMB__', [string]$BigFileMB)
+$mk = Invoke-WslScript $Distro $setupScript
 Record 'probe dir' $probeDir
 Record 'created sample (small dir + big file + symlink)' (($mk | Out-String).Trim() -replace "`r?`n", ' | ')
 
@@ -406,7 +449,12 @@ if ($unc) {
 }
 
 # Can we ask WSL for metadata cheaply in batch (one call for the whole directory)?
-$batch = Wsl $Distro @('-e', 'bash', '-lc', "cd $probeDir/small && stat -c '%a|%U|%G|%s|%n' * | head -3")
+$batchScript = @'
+cd __PROBEDIR__/small
+stat -c '%a|%U|%G|%s|%n' * | head -3
+'@
+$batchScript = $batchScript.Replace('__PROBEDIR__', $probeDir)
+$batch = Invoke-WslScript $Distro $batchScript
 Record 'C: single-call batch stat (first 3 lines)' (($batch | Out-String).Trim() -replace "`r?`n", ' /// ')
 Note 'If one call can return the whole directory with metadata, path C becomes one round trip per directory - that is the design to aim for.'
 
