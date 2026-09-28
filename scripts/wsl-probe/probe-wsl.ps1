@@ -58,28 +58,53 @@ function Median-Ms([scriptblock]$block, [int]$runs = 5) {
     $sorted = $samples | Sort-Object
     return [math]::Round($sorted[[int][math]::Floor($sorted.Count / 2)], 1)
 }
-# wsl.exe is two things wearing one name, and the two do NOT share an output encoding:
-#   * management commands (--list / --status / --version / --help) are printed by wsl.exe
-#     itself, as UTF-16LE;
-#   * "wsl -d X -- <cmd>" passes the Linux child process's bytes through verbatim, and
-#     those are UTF-8.
-# PowerShell decodes external output with [Console]::OutputEncoding, so one setting for
-# both mangles one of them - decoding exec output as UTF-16 was measured to be exactly
-# the mojibake seen in the field. Pick the decoder per call.
-# (WSL_UTF8=1 is not honoured here: measured ignored on Win10 19045.)
-function Invoke-WslRaw([string[]]$wslArgs, [switch]$Utf16) {
-    $prev = [Console]::OutputEncoding
-    try {
-        if ($Utf16) { [Console]::OutputEncoding = [System.Text.Encoding]::Unicode }
-        else        { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
-        return (& wsl.exe @wslArgs 2>&1)
-    } finally {
-        [Console]::OutputEncoding = $prev
+# wsl.exe's output encoding is NOT stable across versions, and no single
+# [Console]::OutputEncoding can satisfy all of them. Measured on two machines:
+#   * inbox WSL on Win10 19045  - management output is UTF-16LE
+#   * WSL 2.7.10 (Store) on Win11 26200 - the SAME commands write UTF-8
+#     (host log: "WSL 版本: 2.7.10" decoded as UTF-16LE gave "南⁌觧겈본›⸲⸷〱〮")
+#   * "wsl -d X -- <cmd>" passes the Linux child's bytes through verbatim - UTF-8
+# WSL_UTF8=1 is not a fix either: measured ignored on the Win10 inbox build.
+# So stop guessing the encoding. Capture the raw bytes and decide from the bytes.
+#
+# UTF-16LE keeps a 0x00 in most odd byte positions as soon as the text contains ASCII
+# (colons, digits, paths), whereas UTF-8 text has almost none. That asymmetry is the tell.
+function Decode-WslBytes([byte[]]$bytes) {
+    if (-not $bytes -or $bytes.Length -eq 0) { return '' }
+    if ($bytes.Length -lt 2) { return [string][char]$bytes[0] }
+    $pairs = [int]($bytes.Length / 2)
+    $oddNulls = 0
+    for ($i = 1; $i -lt $bytes.Length; $i += 2) { if ($bytes[$i] -eq 0) { $oddNulls++ } }
+    if ($pairs -gt 0 -and ($oddNulls / $pairs) -gt 0.3) {
+        return [System.Text.Encoding]::Unicode.GetString($bytes)
     }
+    return (New-Object System.Text.UTF8Encoding($false)).GetString($bytes)
 }
-# Management output is UTF-16LE.
-function WslRaw([string[]]$wslArgs) { return (Invoke-WslRaw -wslArgs $wslArgs -Utf16) }
-# Running a Linux command: the child's UTF-8 bytes come straight through.
+function Invoke-WslRaw([string[]]$wslArgs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'wsl.exe'
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $quoted = @()
+    foreach ($a in $wslArgs) {
+        if ($a -match '[\s"]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
+    }
+    $psi.Arguments = ($quoted -join ' ')
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outMs = New-Object System.IO.MemoryStream
+    $errMs = New-Object System.IO.MemoryStream
+    # Read both streams asynchronously: draining one to the end first can deadlock on a full pipe.
+    $t1 = $p.StandardOutput.BaseStream.CopyToAsync($outMs)
+    $t2 = $p.StandardError.BaseStream.CopyToAsync($errMs)
+    $p.WaitForExit()
+    $t1.Wait(); $t2.Wait()
+    $text = (Decode-WslBytes $outMs.ToArray()) + (Decode-WslBytes $errMs.ToArray())
+    return ($text -split "`r?`n")
+}
+# Management output and the pass-through bytes of "wsl -d X -- <cmd>" now share one
+# byte-level decision, so a WSL version bump cannot silently reintroduce mojibake.
+function WslRaw([string[]]$wslArgs) { return (Invoke-WslRaw $wslArgs) }
 function Wsl([string]$distro, [string[]]$wslArgs) {
     if ($distro) { return (Invoke-WslRaw (@('-d', $distro, '--') + $wslArgs)) }
     return (Invoke-WslRaw (@('--') + $wslArgs))
