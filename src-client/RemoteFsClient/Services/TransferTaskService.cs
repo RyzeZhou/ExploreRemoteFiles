@@ -126,6 +126,13 @@ public sealed class TransferTask : INotifyPropertyChanged
             _lastAt = now;
         }
         _done = done;
+        // One-shot diagnostic for the "green bar never moves" report. A single-file
+        // download starts with total=0 (see Program.cs DownloadTracked) and depends
+        // entirely on the first progress frame to learn the size; the bar can only
+        // move once a total exists. If this line never shows up in
+        // %TEMP%\rfs-tasks.log, no usable total ever arrived. Logged once per task.
+        if (total > 0 && _total == 0)
+            TransferTaskService.Log($"first total id={Id} total={total} done={done}");
         if (total > 0) _total = total;
         Raise(nameof(Percent));
         Raise(nameof(ProgressText));
@@ -264,7 +271,7 @@ public sealed class TransferTaskService
 
     /// <summary>Diagnostic log (%TEMP%/rfs-tasks.log): job begin/end only, so a
     /// missing/working progress pipe can be verified without a debugger.</summary>
-    private static void Log(string message)
+    internal static void Log(string message)
     {
         try
         {
