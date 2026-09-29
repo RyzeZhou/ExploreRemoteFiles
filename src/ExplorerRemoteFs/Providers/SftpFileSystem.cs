@@ -275,36 +275,88 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         if (_client is null) return;
         long total = 0;
         try { total = _client.GetAttributes(remotePath).Size; } catch { }
+
+        // 断点续传：只有在"本地已有半截文件"且"它比远端短"时才接上。
+        // 本地不比远端短（相等或更长）说明远端文件换过、或者上一轮其实写完了 —— 重下更安全。
+        // 注意 SFTP 与 FTP 的差别：FTP 靠 REST 让服务器从头跳到断点，SFTP 没有这个命令，
+        // 靠的是协议本身支持带偏移的随机读（SftpFileStream.Seek）。
+        long offset = 0;
+        if (resume)
+        {
+            try { offset = new FileInfo(localPath).Length; } catch { }
+            if (offset >= total) offset = 0;
+        }
+
+        if (offset > 0)
+            DownloadResumed(remotePath, localPath, offset, total, progress, token);
+        else
+            DownloadFresh(remotePath, localPath, total, progress, token);
+
+        progress?.Invoke(new FileInfo(localPath).Length, new FileInfo(localPath).Length);
+        Utils.ShellLog.Write($"SFTP get: {remotePath} -> {localPath}" +
+                             (offset > 0 ? $" (resumed at {offset})" : ""));
+    }
+
+    /// <summary>全量下载：交给 SSH.NET 自己的异步实现（这条路已经过实机验证）。</summary>
+    private void DownloadFresh(string remotePath, string localPath, long total,
+                               Action<long, long>? progress, CancellationToken token)
+    {
         // 本地临时文件必须以**共享读**方式打开：Shell 扩展在下载进行中就要读它
         // （边下边读）。File.Create 默认 FileShare.None，扩展侧会拿到
         // ERROR_SHARING_VIOLATION(32)，表现为"磁盘操作失败"。
-        using (var fs = new FileStream(localPath, FileMode.Create, FileAccess.Write,
-                                       FileShare.Read | FileShare.Write | FileShare.Delete))
+        using var fs = new FileStream(localPath, FileMode.Create, FileAccess.Write,
+                                      FileShare.Read | FileShare.Write | FileShare.Delete);
+        try
         {
-            try
-            {
-                // 取消走 API 自己的 CancellationToken，**绝不能**在进度回调里抛异常：
-                // SSH.NET 的同步 DownloadFile 把回调丢到线程池执行（内部 ThreadPoolProgress
-                // + 写死 CancellationToken.None），回调里抛 OperationCanceledException 会变成
-                // 线程池未处理异常、直接终止常驻服务进程（2026-09-20 用户实测："点取消后服务
-                // 程序崩溃"），而且那个回调也取消不了下载、只会炸进程。
-                // 异步重载把 token 交给 SFTP 请求本身：取消时 ReadAsync/WriteAsync 抛出的 OCE
-                // 回到 GetResult() 的调用线程，由上层按"用户取消"处理；进度回调只负责上报
-                // （以及服务侧的暂停闸门），经 SafeProgress 包装后永不抛出。
-                IProgress<DownloadFileProgressReport>? reporter = progress is null
-                    ? null
-                    : new SafeProgress<DownloadFileProgressReport>(r => progress((long)r.TotalBytesDownloaded, total));
-                _client.DownloadFileAsync(remotePath, fs, reporter, token).GetAwaiter().GetResult();
-            }
-            catch
-            {
-                // 中断/失败：删掉半截文件，别让它被当成"下载完成"
-                try { fs.Dispose(); File.Delete(localPath); } catch { }
-                throw;
-            }
+            // 取消走 API 自己的 CancellationToken，**绝不能**在进度回调里抛异常：
+            // SSH.NET 的同步 DownloadFile 把回调丢到线程池执行（内部 ThreadPoolProgress
+            // + 写死 CancellationToken.None），回调里抛 OperationCanceledException 会变成
+            // 线程池未处理异常、直接终止常驻服务进程（2026-09-20 用户实测："点取消后服务
+            // 程序崩溃"），而且那个回调也取消不了下载、只会炸进程。
+            // 异步重载把 token 交给 SFTP 请求本身：取消时 ReadAsync/WriteAsync 抛出的 OCE
+            // 回到 GetResult() 的调用线程，由上层按"用户取消"处理；进度回调只负责上报
+            // （以及服务侧的暂停闸门），经 SafeProgress 包装后永不抛出。
+            IProgress<DownloadFileProgressReport>? reporter = progress is null
+                ? null
+                : new SafeProgress<DownloadFileProgressReport>(r => progress((long)r.TotalBytesDownloaded, total));
+            _client!.DownloadFileAsync(remotePath, fs, reporter, token).GetAwaiter().GetResult();
         }
-        progress?.Invoke(new FileInfo(localPath).Length, new FileInfo(localPath).Length);
-        Utils.ShellLog.Write($"SFTP get: {remotePath} -> {localPath}");
+        catch
+        {
+            // 中断/失败：删掉半截文件，别让它被当成"下载完成"
+            try { fs.Dispose(); File.Delete(localPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>断点续传：SFTP 支持带偏移的随机读，从本地已有长度处接上。
+    ///
+    /// 与全量下载的关键差别：**失败时不删本地文件** —— 那半截文件正是下一次续传的依据。
+    /// 上层用 <c>ResumeStore</c> 记录"这次传输被打断过"，所以它不会被误当成"下载完成"；
+    /// 这也正是 FTP 那条路当前存在的矛盾（FTP 在 catch 里无条件 File.Delete，
+    /// 于是 Resume 模式实际上永远从 0 开始）—— 这里不重复那个错误。</summary>
+    private void DownloadResumed(string remotePath, string localPath, long offset, long total,
+                                 Action<long, long>? progress, CancellationToken token)
+    {
+        using var remote = _client!.OpenRead(remotePath);
+        remote.Seek(offset, SeekOrigin.Begin);
+        using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Write,
+                                      FileShare.Read | FileShare.Write | FileShare.Delete);
+        fs.Seek(offset, SeekOrigin.Begin);
+
+        byte[] buffer = new byte[81920];
+        long done = offset;
+        int n;
+        while ((n = remote.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            // 取消检查放在**读写循环**里，而不是进度回调里 —— 回调抛异常会变成线程池
+            // 未处理异常、直接带走常驻服务进程（见 DownloadFresh 的长注释）。
+            token.ThrowIfCancellationRequested();
+            fs.Write(buffer, 0, n);
+            done += n;
+            progress?.Invoke(done, total > 0 ? total : done);
+        }
+        fs.Flush();
     }
 
     /// <summary>直传流：把远程文件**直接**写进给定的输出流（服务侧往命名管道里吐，

@@ -504,7 +504,7 @@ static void UploadTracked(IRemoteFileSystem fs, string server, string local, str
     try { total = new FileInfo(local).Length; } catch { }
     // Resume only when THIS transfer was interrupted before (see ResumeStore):
     // resuming blindly could append onto an unrelated same-named file.
-    bool resume = ResumeStore.HasPending("upload", server, remote, total);
+    bool resume = ResumeStore.HasPending("upload", server, remote);
     if (resume) JobReporter.Note("resume upload " + remote);
     JobReporter.Begin("upload", server, local, remote, total);
     DateTime lastMark = DateTime.MinValue;
@@ -532,9 +532,11 @@ static void UploadTracked(IRemoteFileSystem fs, string server, string local, str
 
 static void DownloadTracked(IRemoteFileSystem fs, string server, string remote, string local)
 {
+    // sourceSize 只用于写记录（表示"这次开始时本地有多大"），不参与匹配 ——
+    // 它每次重试都不同，拿它当键会让续传永远不触发（见 ResumeStore.HasPending 的说明）。
     long sourceSize = 0;
     try { sourceSize = new FileInfo(local).Length; } catch { }
-    bool resume = ResumeStore.HasPending("download", server, local, sourceSize);
+    bool resume = ResumeStore.HasPending("download", server, local);
     if (resume) JobReporter.Note("resume download " + remote);
     JobReporter.Begin("download", server, local, remote, 0);
     DateTime lastMark = DateTime.MinValue;

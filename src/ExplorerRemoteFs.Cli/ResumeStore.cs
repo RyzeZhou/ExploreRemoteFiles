@@ -21,20 +21,23 @@ internal static class ResumeStore
     private static string Key(string direction, string server, string path)
         => direction + "\t" + server + "\t" + path;
 
-    /// <summary>TRUE when this exact transfer was interrupted before.</summary>
-    public static bool HasPending(string direction, string server, string path, long sourceSize)
+    /// <summary>TRUE when this exact transfer was interrupted before.
+    ///
+    /// 不再拿 sourceSize 做匹配：对 download 而言它取的是"本地已有文件的长度"，
+    /// 而这个值每次重试都会变（第一次文件还不存在 = 0，第二次是半截文件的长度），
+    /// 要求两者严格相等 ⇒ **download 的续传永远触发不了**。
+    /// 记录的存在本身就说明"这个传输上次没做完"（成功时会 Clear），
+    /// 所以按 (direction, server, path) 匹配即可。
+    ///
+    /// 那个已经记下的 size 仍留在文件里：它对 upload 是有意义的标识，
+    /// 也便于人工排查"这条记录是哪次传输留下的"。</summary>
+    public static bool HasPending(string direction, string server, string path)
     {
         lock (Gate)
         {
             string want = Key(direction, server, path) + "\t";
             foreach (string line in ReadLines())
-            {
-                if (!line.StartsWith(want, StringComparison.Ordinal)) continue;
-                string[] f = line.Split('\t');
-                // f[3] = source size, f[4] = bytes done
-                if (f.Length >= 5 && long.TryParse(f[3], out long size) && size == sourceSize)
-                    return true;
-            }
+                if (line.StartsWith(want, StringComparison.Ordinal)) return true;
             return false;
         }
     }
