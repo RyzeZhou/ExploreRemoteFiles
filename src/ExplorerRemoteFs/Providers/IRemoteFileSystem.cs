@@ -22,6 +22,17 @@ public interface IRemoteFileSystem : IDisposable
     /// <summary>列出目录内容（不含 . 和 ..）。</summary>
     IReadOnlyList<RemoteEntry> List(string path);
 
+    /// <summary>取**单个**条目的属性，不列整个目录 —— 同步扫描需要的只是"这个名字现在的属性"，
+    /// 为了一个名字去列一整目录在远程是纯浪费。目标不存在时返回 null（与 List 的"不存在"一致）。</summary>
+    RemoteEntry? Stat(string path);
+
+    /// <summary>设置远程文件的修改时间（UTC）。
+    ///
+    /// **这是同步正确性的前提**：不改远程 mtime，两端就永远"看起来不一致"，
+    /// 于是反复重传、把"没变"误判成"更新"。FTP 走 MFMT（RFC 3659）；
+    /// 站点不支持时必须**明确抛出** —— 静默成功会让同步以为时间已经设好，比报错更坏。</summary>
+    void SetTimes(string path, DateTime utcLastWrite);
+
     /// <summary>
     /// 探测服务器时区偏移（分钟）；探测不到返回 null。
     /// 两个协议都不传时区，所以「按服务器时区显示」只能靠它：FTP 用 MDTM(UTC) 与

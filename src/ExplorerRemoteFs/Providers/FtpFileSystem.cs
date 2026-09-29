@@ -310,12 +310,84 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         }
     }
 
+    public RemoteEntry? Stat(string path)
+    {
+        EnsureConnected();
+        if (_client is null) return null;
+        FtpListItem? item;
+        try { item = _client.GetObjectInfo(path); }
+        catch { return null; }
+        if (item is null) return null;
+
+        bool isDir = item.Type == FtpObjectType.Directory;
+        bool isLink = item.Type == FtpObjectType.Link;
+        string trimmed = path.TrimEnd('/');
+        int slash = trimmed.LastIndexOf('/');
+
+        return new RemoteEntry
+        {
+            Name = string.IsNullOrEmpty(item.Name)
+                     ? (slash >= 0 ? trimmed[(slash + 1)..] : trimmed)
+                     : item.Name,
+            Path = path,
+            IsDirectory = isDir,
+            IsSymlink = isLink,
+            Mode = item.RawPermissions?.ToString(),
+            Owner = string.IsNullOrEmpty(item.RawOwner) ? null : item.RawOwner,
+            Group = string.IsNullOrEmpty(item.RawGroup) ? null : item.RawGroup,
+            Size = item.Size,
+            LastWriteTime = item.Modified == DateTime.MinValue
+                            ? null
+                            : ToUtc(item.Modified, ServerOffsetMinutes),
+            ServerUtcOffsetMinutes = ServerOffsetMinutes,
+            SymlinkTarget = string.IsNullOrEmpty(item.LinkTarget) ? null : item.LinkTarget
+        };
+    }
+
+    public void SetTimes(string path, DateTime utcLastWrite)
+    {
+        EnsureConnected();
+        if (_client is null) return;
+        // MFMT（RFC 3659）—— 相当多的 FTP 服务器并不实现它。
+        // 不支持时必须**明确抛出**：静默成功会让同步以为时间已经设好，
+        // 于是两端永远"看起来不一致"，反复重传。
+        // 手工发 MFMT 而不是用 FluentFTP 的 SetModifiedTime：后者返回 void，
+        // 服务器拒绝了也无从得知，正好会变成上面说的那种"静默成功"。
+        string stamp = utcLastWrite.ToString("yyyyMMddHHmmss");
+        var resp = _client.Execute($"MFMT {stamp} {path}");
+        if (IsError(resp))
+            throw new InvalidOperationException(
+                $"FTP server rejected MFMT (cannot set modification time): {path} ({resp.Code} {resp.Message})");
+        Utils.ShellLog.Write($"FTP settime: {path} = {utcLastWrite:O}");
+    }
+
     public void Upload(string localPath, string remotePath, Action<long, long>? progress = null, bool resume = false,
                        CancellationToken token = default, Action? waitWhilePaused = null)
     {
         token.ThrowIfCancellationRequested();
         EnsureConnected();
         if (_client is null) return;
+
+        // 原子上传：与 SFTP 同一条纪律 —— 半截文件绝不叫正式名。
+        // （中断时留下 .erf-part，对端扫描不会把它当成"完整的新版本"。）
+        string partPath = remotePath + ".erf-part";
+        try
+        {
+            UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
+            try { _client.DeleteFile(remotePath); } catch { /* 本来就不存在 */ }
+            _client.Rename(partPath, remotePath);
+        }
+        catch
+        {
+            try { _client.DeleteFile(partPath); } catch { }
+            throw;
+        }
+        Utils.ShellLog.Write($"FTP put: {localPath} -> {remotePath}");
+    }
+
+    private void UploadCore(string localPath, string remotePath, Action<long, long>? progress, bool resume,
+                            CancellationToken token, Action? waitWhilePaused)
+    {
         long total = 0;
         try { total = new FileInfo(localPath).Length; } catch { }
         Action<FtpProgress>? fp = null;
@@ -325,11 +397,10 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         // FtpRemoteExists.Resume makes FluentFTP issue REST and continue from
         // the remote file's current size.
         var mode = resume ? FtpRemoteExists.Resume : FtpRemoteExists.Overwrite;
-        var result = _client.UploadFile(localPath, remotePath, mode, true, FtpVerify.None, fp);
+        var result = _client!.UploadFile(localPath, remotePath, mode, true, FtpVerify.None, fp);
         if (result == FtpStatus.Failed)
             throw new InvalidOperationException($"FTP upload failed: {remotePath}");
         progress?.Invoke(total, total);
-        Utils.ShellLog.Write($"FTP put: {localPath} -> {remotePath}");
     }
 
     public void SetPermissions(string path, int mode)

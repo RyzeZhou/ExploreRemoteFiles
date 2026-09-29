@@ -376,12 +376,100 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         Utils.ShellLog.Write($"SFTP stream: {remotePath}");
     }
 
+    public RemoteEntry? Stat(string path)
+    {
+        EnsureConnected();
+        if (_client is null) return null;
+
+        SftpFileAttributes a;
+        try { a = _client.GetAttributes(path); }
+        catch (SftpPathNotFoundException) { return null; }
+
+        EnsureServerOffset();
+        bool isDir = a.IsDirectory;
+        bool isLink = a.IsSymbolicLink;
+        string trimmed = path.TrimEnd('/');
+        int slash = trimmed.LastIndexOf('/');
+
+        return new RemoteEntry
+        {
+            Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
+            Path = path,
+            IsDirectory = isDir,
+            IsSymlink = isLink,
+            Mode = FormatMode(a, isDir, isLink),
+            Owner = LookupUser(a.UserId),
+            Group = LookupGroup(a.GroupId),
+            Uid = a.UserId,
+            Gid = a.GroupId,
+            Size = (long)a.Size,
+            // 与 List 走同一条归一：SSH.NET 的时间戳实测是"本地时间的字面值"，
+            // 这里若直接用会让同一条链路出现两种结果。
+            LastWriteTime = ToUtc(a.LastWriteTime),
+            ServerUtcOffsetMinutes = ServerOffsetMinutes,
+            SymlinkTarget = isLink ? path : null
+        };
+    }
+
+    public void SetTimes(string path, DateTime utcLastWrite)
+    {
+        EnsureConnected();
+        if (_client is null) return;
+        var a = _client.GetAttributes(path);
+        a.LastWriteTimeUtc = utcLastWrite;
+        _client.SetAttributes(path, a);
+        Utils.ShellLog.Write($"SFTP settime: {path} = {utcLastWrite:O}");
+    }
+
+    /// <summary>与 FormatMode(ISftpFile,...) 同一套规则。两份重载存在的原因：
+    /// List 拿到的是 ISftpFile、Stat 拿到的是 SftpFileAttributes，两者属性同名但类型无关。</summary>
+    private static string FormatMode(SftpFileAttributes a, bool isDir, bool isLink)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(isLink ? 'l' : isDir ? 'd' : '-');
+        sb.Append(a.OwnerCanRead ? 'r' : '-');
+        sb.Append(a.OwnerCanWrite ? 'w' : '-');
+        sb.Append(a.OwnerCanExecute ? 'x' : '-');
+        sb.Append(a.GroupCanRead ? 'r' : '-');
+        sb.Append(a.GroupCanWrite ? 'w' : '-');
+        sb.Append(a.GroupCanExecute ? 'x' : '-');
+        sb.Append(a.OthersCanRead ? 'r' : '-');
+        sb.Append(a.OthersCanWrite ? 'w' : '-');
+        sb.Append(a.OthersCanExecute ? 'x' : '-');
+        return sb.ToString();
+    }
+
     public void Upload(string localPath, string remotePath, Action<long, long>? progress = null, bool resume = false,
                        CancellationToken token = default, Action? waitWhilePaused = null)
     {
         token.ThrowIfCancellationRequested();
         EnsureConnected();
         if (_client is null) return;
+
+        // 原子上传：先写 <name>.erf-part，成功后再改名成正式名。
+        // 为什么必须这样 —— 中断会留下一个**半截文件**；如果它就叫正式名，对端
+        // （尤其是同步扫描）会把它当成"完整的新版本"，那比直接失败更糟。
+        // 顺带：断点续传写在 .part 上语义也更自然 —— 半成品永远不叫正式名。
+        string partPath = remotePath + ".erf-part";
+        try
+        {
+            UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
+            // 落地：SSH_FXP_RENAME 在多数服务器上**拒绝覆盖已存在的目标**，
+            // 所以先删再改名（中间有一瞬目标不存在，这是该协议下的常规做法）。
+            try { _client.DeleteFile(remotePath); } catch { /* 本来就不存在 */ }
+            _client.RenameFile(partPath, remotePath);
+        }
+        catch
+        {
+            try { _client.DeleteFile(partPath); } catch { }
+            throw;
+        }
+        Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}");
+    }
+
+    private void UploadCore(string localPath, string remotePath, Action<long, long>? progress, bool resume,
+                            CancellationToken token, Action? waitWhilePaused)
+    {
         long total = 0;
         try { total = new FileInfo(localPath).Length; } catch { }
         // 暂停/取消都放在**输入流**上：上传循环在自己的线程上 await input.ReadAsync(...)，
@@ -392,10 +480,9 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         IProgress<UploadFileProgressReport>? reporter = progress is null
             ? null
             : new SafeProgress<UploadFileProgressReport>(r => progress((long)r.TotalBytesUploaded, total));
-        _client.UploadFileAsync(fs, remotePath, true /* canOverride：与旧行为一致 */, reporter, token)
-               .GetAwaiter().GetResult();
+        _client!.UploadFileAsync(fs, remotePath, true /* canOverride */, reporter, token)
+                .GetAwaiter().GetResult();
         progress?.Invoke(total, total);
-        Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}");
     }
 
     public void SetPermissions(string path, int mode)
