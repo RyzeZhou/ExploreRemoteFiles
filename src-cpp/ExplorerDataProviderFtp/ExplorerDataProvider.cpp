@@ -17,6 +17,7 @@
 #include <new>  // std::nothrow
 #include <string>
 #include <vector>
+#include <map>
 #include <time.h>
 #include "FtpMeta.h"
 #include "FtpSites.h"
@@ -267,6 +268,65 @@ static PCFVITEMID IsOursItem(PCUIDLIST_RELATIVE p)
 {
     return (p && p->mkid.cb >= FIELD_OFFSET(FVITEMID, szName) + sizeof(WCHAR) &&
             ((PCFVITEMID)p)->MyObjID == MYOBJID) ? (PCFVITEMID)p : NULL;
+}
+
+// ── 按扩展名解析"系统关联图标" ───────────────────────────────────────────────
+// 远程文件在本机并不存在，所以必须带 SHGFI_USEFILEATTRIBUTES：加了它，SHGetFileInfo
+// 只按扩展名去查注册表里的文件关联，完全不碰文件系统 —— 这是它能用于远程的前提。
+//
+// 返回"位置 + 索引"而不是 HICON：IExtractIcon::GetIconLocation 的契约本身就是返回位置，
+// 由 explorer 自己加载。本扩展跑在 explorer 进程里，一旦 DLL 被卸载，我们自己持有的
+// 任何 HICON 都会变成野句柄。
+//
+// 缓存是必须的：一个目录里扩展名高度重复（几十个 .jpg），不缓存就是每项一次系统查询。
+struct ErfIconLocation
+{
+    std::wstring path;
+    int index;
+};
+
+static BOOL ErfResolveIconByExtension(PCWSTR extension, ErfIconLocation &out)
+{
+    static SRWLOCK s_lock = SRWLOCK_INIT;
+    static std::map<std::wstring, ErfIconLocation> s_hits;
+    static std::map<std::wstring, BOOL> s_misses;   // 记住查不到的，别反复查
+
+    std::wstring key = extension ? extension : L"";
+    for (size_t i = 0; i < key.size(); ++i)
+    {
+        WCHAR c = key[i];
+        if (c >= L'A' && c <= L'Z') key[i] = (WCHAR)(c - L'A' + L'a');
+    }
+
+    AcquireSRWLockShared(&s_lock);
+    std::map<std::wstring, ErfIconLocation>::const_iterator hit = s_hits.find(key);
+    BOOL found = (hit != s_hits.end());
+    if (found) out = hit->second;
+    BOOL knownMiss = (s_misses.find(key) != s_misses.end());
+    ReleaseSRWLockShared(&s_lock);
+
+    if (found) return TRUE;
+    if (knownMiss) return FALSE;
+
+    // 文件名本身无所谓，系统只看最后那个扩展名。
+    WCHAR probeName[MAX_PATH] = {};
+    if (key.empty()) StringCchCopyW(probeName, ARRAYSIZE(probeName), L"erf");
+    else StringCchPrintfW(probeName, ARRAYSIZE(probeName), L"erf%s", key.c_str());
+
+    SHFILEINFO sfi = {};
+    BOOL ok = SHGetFileInfoW(probeName, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                             SHGFI_ICONLOCATION | SHGFI_USEFILEATTRIBUTES | SHGFI_LARGEICON)
+              && sfi.szDisplayName[0];
+
+    ErfIconLocation resolved = {};
+    if (ok) { resolved.path = sfi.szDisplayName; resolved.index = sfi.iIcon; }
+
+    AcquireSRWLockExclusive(&s_lock);
+    if (ok) s_hits[key] = resolved; else s_misses[key] = TRUE;
+    ReleaseSRWLockExclusive(&s_lock);
+
+    if (ok) out = resolved;
+    return ok;
 }
 static BOOL GetPidlSite(PCIDLIST_ABSOLUTE abs, PWSTR out, UINT cch)
 {
@@ -1759,11 +1819,24 @@ try
                     else
                         hr = pdxi->SetNormalIcon(L"shell32.dll", 15);
                 }
+                else if (fIsFolder)
+                {
+                    // 目录：与本地一致的普通文件夹图标（shell32 索引 4）。
+                    hr = pdxi->SetNormalIcon(L"shell32.dll", 4);
+                }
                 else
                 {
-                    // This refers to icon indices in shell32.  You can also supply custom icons or
-                    // register IExtractImage to support general images.
-                    hr = pdxi->SetNormalIcon(L"shell32.dll", fIsFolder ? 4 : 1);
+                    // 文件：按扩展名取系统关联图标，让远程的 .pdf / .zip / .py 各自显示成
+                    // 本地那样的图标，而不是清一色的"通用白纸"（shell32 索引 1）。
+                    WCHAR fileName[260] = {};
+                    PCFVITEMID item = IsOursItem(apidl[0]);
+                    if (item) StringCchCopyN(fileName, ARRAYSIZE(fileName), item->szName, item->cchName);
+
+                    ErfIconLocation icon = {};
+                    if (fileName[0] && ErfResolveIconByExtension(PathFindExtensionW(fileName), icon))
+                        hr = pdxi->SetNormalIcon(icon.path.c_str(), icon.index);
+                    else
+                        hr = pdxi->SetNormalIcon(L"shell32.dll", 1);   // 回退：通用文件图标
                 }
             }
             if (SUCCEEDED(hr))
