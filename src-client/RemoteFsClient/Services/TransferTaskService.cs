@@ -19,6 +19,22 @@ public sealed class TransferTask : INotifyPropertyChanged
     public string Name { get; init; } = "";
     public string LocalPath { get; init; } = "";
     public string RemotePath { get; init; } = "";
+
+    /// <summary>分组键：落在同一目录的传输收进一个可折叠组，队列不再是一长条平铺。
+    /// 下载看本地目标目录、上传看远程目标目录 —— 也就是用户关心的"这批文件去了哪儿"。
+    /// 取不到目录时退化成批号或文件名，保证仍能成组而不是散成一片。</summary>
+    public string GroupKey
+    {
+        get
+        {
+            string path = Direction == "upload" ? RemotePath : LocalPath;
+            if (string.IsNullOrEmpty(path)) path = RemotePath.Length > 0 ? RemotePath : LocalPath;
+            int cut = path.LastIndexOfAny(new[] { '/', '\\' });
+            if (cut > 0) return path[..cut];
+            if (cut == 0) return path[..1];        // 根目录："/" 或 "\"
+            return path.Length > 0 ? path : (BatchId.Length > 0 ? BatchId : Name);
+        }
+    }
     /// <summary>同一次用户操作（一次复制 / 一个文件夹）的批次号：
     /// 取消时按批次一起停 —— 复制引擎取消的语义就是"这次复制不做了"。</summary>
     public string BatchId { get; init; } = "";

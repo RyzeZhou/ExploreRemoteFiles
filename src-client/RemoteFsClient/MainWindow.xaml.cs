@@ -10,6 +10,9 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<Models.SiteInfo> _sites = new();
     private Models.SiteInfo? _selected;
     private ObservableCollection<TransferTask>? _tasks;
+    /// <summary>传输列表的按目录分组视图。必须留字段：只把 View 赋给 ItemsSource 的话
+    /// 这个源没有强引用，会被 GC 掉，分组会莫名其妙消失。</summary>
+    private System.Windows.Data.CollectionViewSource? _transferView;
     private TransferTaskService? _transferService;
     private System.Windows.Threading.DispatcherTimer? _transferSummaryTimer;
 
@@ -41,7 +44,9 @@ public partial class MainWindow : Window
             TColDirection.Header = Ui.IsEnglish ? "Direction" : "方向";
             TColFile.Header = Ui.IsEnglish ? "File" : "文件";
             TColCurFile.Header = Ui.IsEnglish ? "Current file" : "当前文件";
-            TColProgress.Header = Ui.IsEnglish ? "Progress" : "进度";
+            // 进度条列已移除（见 MainWindow.xaml）：LAN 下传输常常不到 100 ms，比进度
+            // 上报的节流窗口还短，进度条只会闪一下停在起点；"已传输"的数字反而把
+            // "32.8 KB / 31.0 MB" 讲得更清楚。
             TColDone.Header = Ui.IsEnglish ? "Transferred" : "已传输";
             TColSpeed.Header = Ui.IsEnglish ? "Speed" : "速度";
             TColStatus.Header = Ui.IsEnglish ? "Status" : "状态";
@@ -65,7 +70,12 @@ public partial class MainWindow : Window
         _transferService = service;
         ObservableCollection<TransferTask> tasks = service.Tasks;
         _tasks = tasks;
-        TransferList.ItemsSource = tasks;
+        // 按目录分组（TransferTask.GroupKey）：一次操作里落在同一目录的传输收进一个
+        // 可折叠组，队列不再是一长条平铺。
+        _transferView = new System.Windows.Data.CollectionViewSource { Source = tasks };
+        _transferView.GroupDescriptions.Add(
+            new System.Windows.Data.PropertyGroupDescription(nameof(TransferTask.GroupKey)));
+        TransferList.ItemsSource = _transferView.View;
         _transferSummaryTimer = new System.Windows.Threading.DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1),

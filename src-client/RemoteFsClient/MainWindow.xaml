@@ -91,20 +91,38 @@
                         </Grid.RowDefinitions>
                         <TextBlock x:Name="TransferSummary" Grid.Row="0" Margin="0,0,0,8" TextWrapping="Wrap"/>
                         <ListView x:Name="TransferList" Grid.Row="1" BorderThickness="1">
+                            <!-- 按目录折叠：一次操作里落在同一目录的传输收进一个可折叠组，
+                                 队列不再是一长条平铺。分组键见 TransferTask.GroupKey。 -->
+                            <ListView.GroupStyle>
+                                <GroupStyle>
+                                    <GroupStyle.ContainerStyle>
+                                        <Style TargetType="{x:Type GroupItem}">
+                                            <Setter Property="Template">
+                                                <Setter.Value>
+                                                    <ControlTemplate TargetType="{x:Type GroupItem}">
+                                                        <Expander IsExpanded="True" Margin="0,1,0,1">
+                                                            <Expander.Header>
+                                                                <StackPanel Orientation="Horizontal">
+                                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"/>
+                                                                    <TextBlock Text="{Binding ItemCount, StringFormat=' ({0})'}" Foreground="#777" Margin="4,0,0,0"/>
+                                                                </StackPanel>
+                                                            </Expander.Header>
+                                                            <ItemsPresenter/>
+                                                        </Expander>
+                                                    </ControlTemplate>
+                                                </Setter.Value>
+                                            </Setter>
+                                        </Style>
+                                    </GroupStyle.ContainerStyle>
+                                </GroupStyle>
+                            </ListView.GroupStyle>
                             <ListView.View>
                                 <GridView>
                                     <GridViewColumn x:Name="TColServer" Width="90" DisplayMemberBinding="{Binding Server}"/>
                                     <GridViewColumn x:Name="TColDirection" Width="60" DisplayMemberBinding="{Binding DirectionLabel}"/>
                                     <GridViewColumn x:Name="TColFile" Width="120" DisplayMemberBinding="{Binding Name}"/>
                                     <GridViewColumn x:Name="TColCurFile" Width="150" DisplayMemberBinding="{Binding CurrentFileText}"/>
-                                    <GridViewColumn x:Name="TColProgress" Width="130">
-                                        <GridViewColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <ProgressBar Height="14" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}"/>
-                                            </DataTemplate>
-                                        </GridViewColumn.CellTemplate>
-                                    </GridViewColumn>
-                                    <GridViewColumn x:Name="TColDone" Width="110" DisplayMemberBinding="{Binding ProgressText}"/>
+                                    <GridViewColumn x:Name="TColDone" Width="150" DisplayMemberBinding="{Binding ProgressText}"/>
                                     <GridViewColumn x:Name="TColSpeed" Width="70" DisplayMemberBinding="{Binding SpeedText}"/>
                                     <GridViewColumn x:Name="TColStatus" Width="60" DisplayMemberBinding="{Binding StatusText}"/>
                                     <GridViewColumn x:Name="TColActions" Width="130">
