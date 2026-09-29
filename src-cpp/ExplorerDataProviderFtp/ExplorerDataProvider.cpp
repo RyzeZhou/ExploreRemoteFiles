@@ -580,11 +580,21 @@ try
     if (!pszName || !ppidl) return E_INVALIDARG;
     *ppidl = NULL;
     ProbeLog(L"[PARSE] enter level=%d name='%s'", m_nLevel, pszName);
+
+    // Shell 把 "::{CLSID}\<name>" 拆开后交给命名空间的 pszName 可能带前导分隔符
+    // （Win11 地址栏输入 ::{CLSID}\WSL:/path 就走到这里）。PathFindNextComponent 只认
+    // 反斜杠：不先跳过它，component 会被切成一个空的 "\"，随后 FtpSiteFind("") 必然失败，
+    // Shell 就报「找不到这个路径，请检查拼写」。
+    // 这条修复来自 2026-09-19 的 a3904de，回滚时丢了 —— 比对 backup/today-before-rollback
+    // 时找回来的（同批 8 个提交里只有这一处和 7f7891b 在 main 里没有等价实现）。
+    PWSTR name = pszName;
+    while (*name == L'\\' || *name == L'/') ++name;
+
     WCHAR component[MAX_PATH] = {};
-    PWSTR next = PathFindNextComponent(pszName);
+    PWSTR next = PathFindNextComponent(name);
     HRESULT hr = (next && *next)
-        ? StringCchCopyN(component, ARRAYSIZE(component), pszName, lstrlen(pszName) - lstrlen(next))
-        : StringCchCopy(component, ARRAYSIZE(component), pszName);
+        ? StringCchCopyN(component, ARRAYSIZE(component), name, lstrlen(name) - lstrlen(next))
+        : StringCchCopy(component, ARRAYSIZE(component), name);
     if (FAILED(hr)) return hr;
     PathRemoveBackslash(component);
 
