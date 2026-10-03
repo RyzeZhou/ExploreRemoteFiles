@@ -328,6 +328,85 @@ static BOOL ErfResolveIconByExtension(PCWSTR extension, ErfIconLocation &out)
     if (ok) out = resolved;
     return ok;
 }
+
+// ── 把图标交回 shell 的正确姿势：自定义 IExtractIconW + GIL_NOTFILENAME ─────────
+// 为什么非走这条路（三条都被实测堵死，别再试）：
+//   1) SHGetFileInfoW(SHGFI_ICONLOCATION | SHGFI_USEFILEATTRIBUTES) 在本机（Win10 19045）
+//      **返回成功、szDisplayName 却是空串**，只留下一个下标 —— 旧代码那句
+//      `&& sfi.szDisplayName[0]` 因此恒为假，所有远程文件一律回退 shell32,1 通用白纸。
+//      这不是配置问题：现代关联在注册表里存的是 AppUserModelID
+//      （AssocQueryString(ASSOCSTR_ICON, ".py") 直接返回 "Microsoft.VisualStudioCode"），
+//      压根没有"某个 dll 的第 N 个资源"可指。
+//   2) GetIconLocation 返回 S_FALSE 指望 shell 来调 DrawIcon —— 实测 explorer 一次都没调
+//      DrawIcon（日志里连一条痕迹都没有），它直接用自己的通用图标。
+//   3) 借 IDefaultExtractIconInit::SetFlags(GIL_NOTFILENAME) 传下标 —— SetNormalIcon/SetFlags
+//      都返回 S_OK，图标却照旧是白纸：那个对象只会"从文件里取图标"，NULL 文件名对它没意义。
+//
+// 剩下的机制是 GIL_NOTFILENAME 的完整语义：带这个标志时 shell 不去开文件，
+// 而是回头调 **IExtractIcon::Extract** 向我们要 HICON。而 HICON 恰好拿得到 ——
+// SHGetFileInfoW(SHGFI_ICON | SHGFI_USEFILEATTRIBUTES) 实测对 .tgz/.md/.py/.pdf 都能
+// 返回真图标句柄，且它就是 shell 给本地同名文件用的那一枚。
+static HICON ErfLoadIconByExtension(PCWSTR probeName, UINT sizeFlag);
+
+class CErfExtractIcon : public IExtractIconW
+{
+public:
+    explicit CErfExtractIcon(PCWSTR probeName) : m_cRef(1) { StringCchCopyW(m_probe, ARRAYSIZE(m_probe), probeName); }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv)
+    {
+        static const QITAB qit[] = { QITABENT(CErfExtractIcon, IExtractIconW), { 0 } };
+        return QISearch(this, qit, riid, ppv);
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_cRef); }
+    IFACEMETHODIMP_(ULONG) Release()
+    {
+        ULONG cRef = InterlockedDecrement(&m_cRef);
+        if (!cRef) delete this;
+        return cRef;
+    }
+
+    IFACEMETHODIMP GetIconLocation(UINT, PWSTR pszIconFile, UINT cchMax, int *piIndex, UINT *pwFlags)
+    {
+        if (pszIconFile && cchMax) StringCchCopyNW(pszIconFile, cchMax, m_probe, ARRAYSIZE(m_probe));
+        *piIndex = 0;
+        *pwFlags = GIL_NOTFILENAME;   // 别去开这个"文件"，来调 Extract 要图标
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Extract(PCWSTR, UINT, HICON *phiconLarge, HICON *phiconSmall, UINT)
+    {
+        if (phiconLarge) *phiconLarge = ErfLoadIconByExtension(m_probe, SHGFI_LARGEICON);
+        if (phiconSmall) *phiconSmall = ErfLoadIconByExtension(m_probe, SHGFI_SMALLICON);
+        BOOL any = (phiconLarge && *phiconLarge) || (phiconSmall && *phiconSmall);
+
+        static LONG s_logged = 0;     // 每项都可能走到，只留前几条证明"确实被调了"
+        if (InterlockedIncrement(&s_logged) <= 8)
+            ProbeLog(L"[ICON] Extract %s large=%p small=%p", m_probe,
+                     phiconLarge ? *phiconLarge : NULL, phiconSmall ? *phiconSmall : NULL);
+        return any ? S_OK : E_FAIL;
+    }
+
+    IFACEMETHODIMP DrawIcon(HICON, UINT) { return E_NOTIMPL; }
+
+private:
+    ~CErfExtractIcon() {}
+
+    LONG  m_cRef;
+    WCHAR m_probe[64];
+};
+
+// 探针对象名（"erf.md" 这种本机并不存在的名字）交给 shell，只要扩展名对得上；
+// 返回的 HICON 归调用方（shell）销毁，所以这里一次一枚、不做缓存。
+static HICON ErfLoadIconByExtension(PCWSTR probeName, UINT sizeFlag)
+{
+    SHFILEINFO sfi = {};
+    if (SHGetFileInfoW(probeName, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | sizeFlag) && sfi.hIcon)
+        return sfi.hIcon;
+    return NULL;
+}
+
 static BOOL GetPidlSite(PCIDLIST_ABSOLUTE abs, PWSTR out, UINT cch)
 {
     out[0] = 0;
@@ -1801,6 +1880,7 @@ try
     else if (riid == IID_IExtractIconW)
     {
         IDefaultExtractIconInit *pdxi;
+        IExtractIconW *pex = NULL;    // 文件走"按扩展名现取"时用的对象
         hr = SHCreateDefaultExtractIcon(IID_PPV_ARGS(&pdxi));
         if (SUCCEEDED(hr))
         {
@@ -1831,19 +1911,39 @@ try
                     WCHAR fileName[260] = {};
                     PCFVITEMID item = IsOursItem(apidl[0]);
                     if (item) StringCchCopyN(fileName, ARRAYSIZE(fileName), item->szName, item->cchName);
+                    PCWSTR ext = fileName[0] ? PathFindExtensionW(fileName) : L"";
 
                     ErfIconLocation icon = {};
-                    if (fileName[0] && ErfResolveIconByExtension(PathFindExtensionW(fileName), icon))
+                    WCHAR probe[64] = {};
+                    BOOL done = FALSE;
+                    if (ErfResolveIconByExtension(ext, icon))
+                    {
                         hr = pdxi->SetNormalIcon(icon.path.c_str(), icon.index);
-                    else
-                        hr = pdxi->SetNormalIcon(L"shell32.dll", 1);   // 回退：通用文件图标
+                        done = TRUE;
+                    }
+                    else if (ext[0] && SUCCEEDED(StringCchPrintfW(probe, ARRAYSIZE(probe), L"erf%s", ext)))
+                    {
+                        pex = new (std::nothrow) CErfExtractIcon(probe);   // 机制见类上方注释
+                        done = (pex != NULL);
+                    }
+                    if (!done)
+                        hr = pdxi->SetNormalIcon(L"shell32.dll", 1);        // 回退：通用文件图标
+
+                    static LONG s_iconLogged = 0;   // 每项每次重绘都会走到，只留前 20 条
+                    if (InterlockedIncrement(&s_iconLogged) <= 20)
+                        ProbeLog(L"[ICON] ext=%s own=%d hr=0x%08X", ext, pex ? 1 : 0, hr);
                 }
             }
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr) && !pex)
             {
                 hr = pdxi->QueryInterface(riid, ppv);
             }
             pdxi->Release();
+        }
+        if (pex && SUCCEEDED(hr))
+        {
+            hr = pex->QueryInterface(riid, ppv);
+            pex->Release();
         }
     }
     else if (riid == IID_IDataObject)
