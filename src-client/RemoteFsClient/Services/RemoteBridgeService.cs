@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Text;
 using ExplorerRemoteFs.Config;
 using ExplorerRemoteFs.Providers;
+using ExplorerRemoteFs.Utils;
 using Microsoft.Data.Sqlite;
 using Microsoft.Win32;
 
@@ -693,6 +694,7 @@ public sealed class RemoteBridgeService : IDisposable
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
+                using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();
@@ -759,6 +761,7 @@ public sealed class RemoteBridgeService : IDisposable
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
+                using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();
@@ -794,6 +797,26 @@ public sealed class RemoteBridgeService : IDisposable
         }
     }
 
+    /// <summary>目标目录里有没有与 <paramref name="remotePath"/> 文件名**只差大小写**的条目。
+    /// 完全同名的返回 null（那是既有的覆盖语义，不归这道检查管）；列目录失败也不拦 ——
+    /// 这是提示性检查，不能因为一个 LIST 失败就把上传整个堵死。</summary>
+    private static string? FindCaseConflict(IRemoteFileSystem fs, string remotePath)
+    {
+        try
+        {
+            string trimmed = remotePath.TrimEnd('/');
+            int slash = trimmed.LastIndexOf('/');
+            string parent = slash > 0 ? trimmed[..slash] : "/";
+            string name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed;
+            foreach (var e in fs.List(parent))
+                if (string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(e.Name, name, StringComparison.Ordinal))
+                    return e.Name;
+        }
+        catch { }
+        return null;
+    }
+
     /// <summary>上传一个本地文件到远程（粘贴 / 编辑回写 / 跨站点复制）。
     /// 与 FetchAsync 同构：走**传输队列**、进度聚合到同一个任务上、取消是终态。</summary>
     private async Task<FetchResult> PutAsync(FetchJob job)
@@ -821,9 +844,29 @@ public sealed class RemoteBridgeService : IDisposable
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
+                using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();
+                // 大小写冲突检查（WinSCP 式）：目标目录里已有只差大小写的同名项时先问一声。
+                // 大小写敏感的服务器上两者会并存 —— Windows 用户极易误以为会覆盖旧文件；
+                // 不敏感的服务器上则会真的覆盖。无论哪种都值得先说一声，不静默替用户做主。
+                string? caseConflict = FindCaseConflict(fs, remote);
+                if (caseConflict is not null)
+                {
+                    Log($"put case-conflict id='{job.Id}' target='{remote}' existing='{caseConflict}'");
+                    var choice = _transfers?.AskChoice(
+                        Ui.IsEnglish ? "Upload: name differs only in case" : "上传：只差大小写的同名项",
+                        Ui.IsEnglish
+                            ? $"The remote folder already has \"{caseConflict}\", which differs from \"{fileName}\" only by letter case.\n\nOn a case-sensitive server both files will coexist; on a case-insensitive server the existing one will be replaced.\n\nUpload anyway?"
+                            : $"远程目录已存在「{caseConflict}」，与要上传的「{fileName}」只差大小写。\n\n大小写敏感的服务器上两者会并存；不敏感的服务器上会覆盖原文件。\n\n仍要上传吗？",
+                        Ui.IsEnglish ? "Upload anyway" : "仍要上传");
+                    if (choice != RemoteFsClient.TicketChoice.Primary)
+                    {
+                        job.Cts.Cancel();   // 让 OCE 走"用户取消"分支，而不是"失败"
+                        cancellation.Token.ThrowIfCancellationRequested();
+                    }
+                }
                 fs.Upload(localPath, remote, (done, total) =>
                 {
                     job.Done = done; job.Total = total;
@@ -876,6 +919,7 @@ public sealed class RemoteBridgeService : IDisposable
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
+                using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();
@@ -990,6 +1034,7 @@ public sealed class RemoteBridgeService : IDisposable
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
+                using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();

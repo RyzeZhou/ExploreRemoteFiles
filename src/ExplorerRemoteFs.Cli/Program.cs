@@ -1,5 +1,6 @@
 using ExplorerRemoteFs.Config;
 using ExplorerRemoteFs.Providers;
+using ExplorerRemoteFs.Utils;
 
 // ExplorerRemoteFs.Cli — 冒烟测试工具：不依赖 Explorer 验证 Provider 层完整链路。
 // Usage:
@@ -452,6 +453,7 @@ static void ScanTree(IRemoteFileSystem fs, string remoteDir, string relDir,
 static void DownloadTreeTracked(IRemoteFileSystem fs, string server, string remoteDir, string localDir,
                                 List<(string Remote, string Rel, long Size)> files, long total)
 {
+    using var gate = SiteGate.Acquire(server);   // 站点级并发上限：整棵树占一个槽位
     JobReporter.Begin("download", server, localDir, remoteDir, total);
     long done = 0;
     bool ok = true;
@@ -500,6 +502,9 @@ static void DownloadTreeTracked(IRemoteFileSystem fs, string server, string remo
 // keeping the CLI's own error behaviour unchanged (rethrow after reporting).
 static void UploadTracked(IRemoteFileSystem fs, string server, string local, string remote)
 {
+    // 站点级并发上限（SiteGate）：与服务侧传输共享同一份每站点预算；
+    // 排队时槽位还没拿到，Begin 之后的队列行只显示等待 —— 语义正确。
+    using var gate = SiteGate.Acquire(server);
     long total = 0;
     try { total = new FileInfo(local).Length; } catch { }
     // Resume only when THIS transfer was interrupted before (see ResumeStore):
@@ -532,6 +537,7 @@ static void UploadTracked(IRemoteFileSystem fs, string server, string local, str
 
 static void DownloadTracked(IRemoteFileSystem fs, string server, string remote, string local)
 {
+    using var gate = SiteGate.Acquire(server);   // 站点级并发上限（与 UploadTracked 同一说明）
     // sourceSize 只用于写记录（表示"这次开始时本地有多大"），不参与匹配 ——
     // 它每次重试都不同，拿它当键会让续传永远不触发（见 ResumeStore.HasPending 的说明）。
     long sourceSize = 0;

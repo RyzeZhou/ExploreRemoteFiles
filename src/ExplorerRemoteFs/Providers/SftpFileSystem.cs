@@ -264,9 +264,8 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         Utils.ShellLog.Write($"SFTP touch: {path}");
     }
 
-    // NOTE: SSH.NET has no resume API; SFTP resume would need OpenWrite + Seek
-    // against the remote offset (TODO). The flag is accepted for interface
-    // compatibility and currently ignored, so SFTP restarts the transfer.
+    // SFTP 断点续传：resume=true 且本地已有比远端短的半截文件时走 DownloadResumed
+    //（带偏移随机读）；否则全量重下。参见下方两个 Download 分支的注释。
     public void Download(string remotePath, string localPath, Action<long, long>? progress = null, bool resume = false,
                          CancellationToken token = default)
     {
@@ -451,9 +450,10 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         // （尤其是同步扫描）会把它当成"完整的新版本"，那比直接失败更糟。
         // 顺带：断点续传写在 .part 上语义也更自然 —— 半成品永远不叫正式名。
         string partPath = remotePath + ".erf-part";
+        long resumedAt = 0;
         try
         {
-            UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
+            resumedAt = UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
             // 落地：SSH_FXP_RENAME 在多数服务器上**拒绝覆盖已存在的目标**，
             // 所以先删再改名（中间有一瞬目标不存在，这是该协议下的常规做法）。
             try { _client.DeleteFile(remotePath); } catch { /* 本来就不存在 */ }
@@ -461,19 +461,39 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         }
         catch
         {
-            try { _client.DeleteFile(partPath); } catch { }
+            // **不删** .erf-part：那半截文件正是下次续传的依据（与 DownloadResumed 同一条理由）。
+            // 它不叫正式名，对端/同步扫描不会把它当成"完整的新版本"，原子上传的初衷仍然成立；
+            // 下次若是全量重传，FileMode.Create 会把它截断，不会串味。
             throw;
         }
-        Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}");
+        Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}" +
+                             (resumedAt > 0 ? $" (resumed at {resumedAt})" : ""));
     }
 
-    private void UploadCore(string localPath, string remotePath, Action<long, long>? progress, bool resume,
+    /// <summary>上传，返回本次实际续传的字节数（0 = 全量）。</summary>
+    private long UploadCore(string localPath, string remotePath, Action<long, long>? progress, bool resume,
                             CancellationToken token, Action? waitWhilePaused)
     {
         long total = 0;
         try { total = new FileInfo(localPath).Length; } catch { }
-        // 暂停/取消都放在**输入流**上：上传循环在自己的线程上 await input.ReadAsync(...)，
-        // 在那里阻塞只会暂停这次上传；放到进度回调里会卡死会话消息线程（见 PausableReadStream）。
+
+        // SFTP 没有 FTP 的 REST 命令：续传靠的是 SSH_FXP_WRITE **本身就带 offset**，
+        // 所以远端流 seek 到已有长度、本地流 seek 到同一处，接着拷就是续传
+        //（与下载侧同理：FTP 让服务器跳，SFTP 客户端自己定位）。
+        // 只在"远端确实有半截、且比源文件短"时接上；不比源文件短就说明源换过了，全量更安全。
+        long offset = 0;
+        if (resume)
+        {
+            try { offset = _client!.GetAttributes(remotePath)?.Size ?? 0; } catch { offset = 0; }
+            if (offset <= 0 || offset >= total) offset = 0;
+        }
+        if (offset > 0)
+        {
+            UploadResumed(localPath, remotePath, offset, total, progress, token, waitWhilePaused);
+            progress?.Invoke(total, total);
+            return offset;
+        }
+
         using Stream fs = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused);
         // 与 Download 同理：同步 UploadFile 把回调丢到线程池执行、写死 CancellationToken.None，
         // 回调里抛异常会终止宿主进程。改走带 token 的异步重载；进度回调经 SafeProgress 永不抛出。
@@ -483,6 +503,31 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         _client!.UploadFileAsync(fs, remotePath, true /* canOverride */, reporter, token)
                 .GetAwaiter().GetResult();
         progress?.Invoke(total, total);
+        return 0;
+    }
+
+    /// <summary>断点续传：从远端 <c>.erf-part</c> 已有长度处接着写。</summary>
+    private void UploadResumed(string localPath, string remotePath, long offset, long total,
+                               Action<long, long>? progress, CancellationToken token, Action? waitWhilePaused)
+    {
+        // OpenOrCreate 而不是 Create —— Create 会截断远端文件，半截成果就白留了。
+        using var remote = _client!.Open(remotePath, FileMode.OpenOrCreate, FileAccess.Write);
+        remote.Seek(offset, SeekOrigin.Begin);
+        // 暂停闸门照旧挂在**输入流**上（进度回调里等会卡死会话消息线程，见 PausableReadStream）。
+        using Stream fs = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused);
+        fs.Seek(offset, SeekOrigin.Begin);
+
+        byte[] buffer = new byte[81920];
+        long done = offset;
+        int n;
+        while ((n = fs.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            // 取消检查放在读写循环里，不放进度回调（回调抛异常会带走常驻服务进程）。
+            token.ThrowIfCancellationRequested();
+            remote.Write(buffer, 0, n);
+            done += n;
+            progress?.Invoke(done, total);
+        }
     }
 
     public void SetPermissions(string path, int mode)

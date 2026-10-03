@@ -264,7 +264,23 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         // Resume uses the FTP REST command (FluentFTP handles it): the server
         // continues from the existing local file's size. Only requested when we
         // know a previous attempt of this transfer was interrupted.
-        var mode = resume ? FtpLocalExists.Resume : FtpLocalExists.Overwrite;
+        // 与 SFTP 同一纪律：只在"本地已有文件且比远端短"时才接上。本地不比远端短
+        // （相等或更长）说明远端文件换过、或者上一轮其实写完了 —— 重下更安全，
+        // 也避免对着满长度文件发 REST 得到 4xx、每次重试都失败还永远留着记录的死循环。
+        var mode = FtpLocalExists.Overwrite;
+        if (resume)
+        {
+            long localLen = 0;
+            try { localLen = new FileInfo(localPath).Length; } catch { }
+            if (localLen > 0)
+            {
+                long remoteLen = -1;
+                try { remoteLen = _client.GetFileSize(remotePath); } catch { }
+                if (remoteLen < 0 || localLen < remoteLen)
+                    mode = FtpLocalExists.Resume;
+            }
+        }
+        bool resumed = mode == FtpLocalExists.Resume;
         FtpStatus result;
         try
         {
@@ -272,13 +288,16 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         }
         catch
         {
-            // 中断/失败：删掉半截文件，别让它被当成"下载完成"
-            try { File.Delete(localPath); } catch { }
+            // 中断/失败：全量下载删掉半截文件，别让它被当成"下载完成"；
+            // 续传下载必须**保留** —— 那半截文件正是下一次续传的依据
+            //（与 SFTP DownloadResumed 同一纪律；此前这里无条件删除，
+            //  导致 FTP 的 Resume 实际永远从 0 开始）。
+            if (!resumed) { try { File.Delete(localPath); } catch { } }
             throw;
         }
         if (result == FtpStatus.Failed)
         {
-            try { File.Delete(localPath); } catch { }
+            if (!resumed) { try { File.Delete(localPath); } catch { } }
             throw new InvalidOperationException($"FTP download failed: {remotePath}");
         }
         progress?.Invoke(new FileInfo(localPath).Length, new FileInfo(localPath).Length);

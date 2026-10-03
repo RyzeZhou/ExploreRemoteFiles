@@ -546,6 +546,23 @@ public sealed class TransferTaskService
         _batchActive = false;           // the next job opens a fresh batch
     }
 
+    /// <summary>后台传输线程弹决策框（WinSCP 式的"传输期询问"，复用票据决策窗：
+    /// 按钮文字就是选项本身）。没有 UI 可弹（服务未启动 / 调度器已停）时返回 Cancel，
+    /// 让调用方走保守路径 —— 绝不在无界面的进程里静默替用户做主。</summary>
+    public RemoteFsClient.TicketChoice AskChoice(string title, string message, string primary, string? secondary = null)
+    {
+        try
+        {
+            return _dispatcher.Invoke(() =>
+            {
+                var window = new RemoteFsClient.TicketChoiceWindow(title, message, primary, secondary);
+                window.ShowDialog();
+                return window.Choice;
+            });
+        }
+        catch { return RemoteFsClient.TicketChoice.Cancel; }
+    }
+
     /// <summary>Number of jobs that have not finished yet.</summary>
     public int RunningCount
     {
