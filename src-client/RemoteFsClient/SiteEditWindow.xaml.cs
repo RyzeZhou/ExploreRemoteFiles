@@ -304,6 +304,11 @@ public partial class SiteEditWindow : Window
     {
         UpdateFtpEncodingVisibility();
         UpdateTerminalTabVisibility();
+        // wsl 站点的 Host 字段填发行版名（wsl -l 的名字）——把标签说清楚，免得用户填 IP
+        if (HostLabel is not null)
+            HostLabel.Text = ((CbType.SelectedItem as ComboBoxItem)?.Content as string ?? "sftp") == "wsl"
+                ? (Ui.IsEnglish ? "Distro (wsl -l)" : "发行版名（wsl -l）")
+                : (Ui.IsEnglish ? "Host" : "主机");
     }
 
     /// <summary>主机/端口/用户名改动后，重新过滤可绑定的 SSH 配置（校验必须同步）。</summary>

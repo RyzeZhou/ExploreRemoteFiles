@@ -15,6 +15,7 @@
 #include <algorithm>
 #include "ProbeLog.h"
 #include "Utils.h"   // ErfHostIsExplorer：MRU 后台活只在资源管理器宿主里跑
+#include "FtpSites.h"   // FtpSiteFind：两段式要认站点类型（wsl 才跑第二段）
 
 // ---------------------------------------------------------------------------
 // 「传输票据」(.erfdl) 开关：打开后 Ctrl+C 产出的"虚拟文件"是**票据**（几百字节），
@@ -457,6 +458,44 @@ inline BOOL FtpBridgeReadReply(HANDLE pipe, std::string &line, ULONGLONG timeout
         }
     }
     return FALSE;
+}
+
+// wsl 混合站点（C1）的第二段元数据：LIST（\\wsl$，内容先出屏）渲染后，由后台线程
+// 异步调用。请求三行：WSLSTAT / site / path；响应逐行 "POSIX\t..." 直到 "WSLSTAT-END"，
+// 失败回一行 "FAIL: ..."。超时放宽到 15s —— 发行版冷启动时 wsl.exe 可能要等几秒。
+inline BOOL FtpBridgeWslStat(PCWSTR site, PCWSTR path, std::string &text)
+{
+    text.clear();
+    HANDLE pipe = FtpBridgeOpenPipe();
+    if (pipe == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL sent = FtpBridgeWriteLine(pipe, L"WSLSTAT") &&
+                FtpBridgeWriteLine(pipe, site ? site : L"") &&
+                FtpBridgeWriteLine(pipe, (path && path[0]) ? path : L"/");
+    if (sent)
+    {
+        char buf[4096]; DWORD got = 0;
+        const ULONGLONG deadline = GetTickCount64() + 15000;
+        while (GetTickCount64() < deadline)
+        {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe, NULL, 0, NULL, &avail, NULL)) break;   // 服务关了连接
+            if (avail > 0)
+            {
+                if (!ReadFile(pipe, buf, sizeof(buf), &got, NULL) || got == 0) break;
+                text.append(buf, got);
+                if (text.find("WSLSTAT-END") != std::string::npos ||
+                    text.rfind("FAIL:", 0) == 0) break;
+            }
+            else Sleep(20);
+        }
+    }
+    CloseHandle(pipe);
+    BOOL complete = text.find("WSLSTAT-END\r\n") != std::string::npos ||
+                    text.find("WSLSTAT-END\n") != std::string::npos;
+    if (!sent || !complete)
+        ProbeLog(L"[WSL] bridge stat incomplete site='%s' path='%s' bytes=%u",
+                 site ? site : L"", path ? path : L"/", (UINT)text.size());
+    return sent && complete;
 }
 
 // 发起一个后台下载：发请求 → 收 "STARTED <jobId>" → **立即返回**。
@@ -1233,6 +1272,113 @@ inline void FtpCachePatchRename(PCWSTR site, PCWSTR folder, PCWSTR oldName, PCWS
     ReleaseSRWLockExclusive(&FtpCacheLock());
 }
 
+// ── wsl 混合站点（C1）两段式的第二段 ──────────────────────────────────────
+// 解析 WSLSTAT 响应行 "POSIX\t<mode>\t<owner>\t<group>\t<完整远程路径>"。
+// name 放最后且给完整路径：Linux 文件名里可以有 tab（罕见但合法），前四段切完
+// 就不再切，basename 在这里取。mode 是 10 位 unix 字符串（stat %A，自带类型位）。
+inline BOOL FtpParseWslStat(const std::string &text, std::vector<FTPENTRY> &out)
+{
+    out.clear();
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        size_t eol = text.find('\n', pos);
+        std::string line = text.substr(pos, (eol == std::string::npos ? text.size() : eol) - pos);
+        pos = (eol == std::string::npos) ? text.size() : eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("POSIX\t", 0) != 0) continue;
+        std::string rest = line.substr(6);
+        size_t t1 = rest.find('\t'); if (t1 == std::string::npos) continue;
+        size_t t2 = rest.find('\t', t1 + 1); if (t2 == std::string::npos) continue;
+        size_t t3 = rest.find('\t', t2 + 1); if (t3 == std::string::npos) continue;
+        std::string mode = rest.substr(0, t1);
+        if (mode.size() < 10) continue;
+        std::string full = rest.substr(t3 + 1);
+        size_t slash = full.find_last_of('/');
+        std::string name = (slash == std::string::npos) ? full : full.substr(slash + 1);
+        if (name.empty() || name == "." || name == "..") continue;
+        FTPENTRY it = {};
+        it.dwMode = 0;
+        for (int i = 0; i < 9; ++i) if (mode[i + 1] != '-') it.dwMode |= (0400 >> i);
+        it.fIsSymlink = (mode[0] == 'l') ? TRUE : FALSE;
+        it.dwUid = 0xFFFFFFFF; it.dwGid = 0xFFFFFFFF;   // wsl.exe 这条路不取数字 uid/gid
+        auto toWide = [&](const std::string &s2, WCHAR *dst, UINT cch)
+        {
+            int need = MultiByteToWideChar(CP_UTF8, 0, s2.c_str(), (int)s2.size(), NULL, 0);
+            if (need <= 0 || need >= (int)cch) return;
+            MultiByteToWideChar(CP_UTF8, 0, s2.c_str(), (int)s2.size(), dst, need);
+        };
+        toWide(rest.substr(t1 + 1, t2 - t1 - 1), it.szOwner, ARRAYSIZE(it.szOwner));
+        toWide(rest.substr(t2 + 1, t3 - t2 - 1), it.szGroup, ARRAYSIZE(it.szGroup));
+        toWide(name, it.szName, ARRAYSIZE(it.szName));
+        if (!it.szName[0]) continue;
+        out.push_back(it);
+    }
+    return TRUE;
+}
+
+// 只补 mode/owner/group/symlink（名字/大小/时间以 \\wsl$ 第一段为准 —— 那是真数据）。
+// patch 完把整份快照落盘，让"补齐后"的版本也能活过 explorer 重启。
+inline void FtpCachePatchPosix(PCWSTR site, PCWSTR folder, const std::vector<FTPENTRY> &posix)
+{
+    if (!site || !site[0]) return;
+    PCWSTR key = (folder && folder[0]) ? folder : L"/";
+    std::vector<FTPENTRY> snapshot;
+    {
+        AcquireSRWLockExclusive(&FtpCacheLock());
+        for (auto &e : FtpCacheEntries())
+            if (0 == StrCmp(e.site, site) && 0 == StrCmp(e.path, key))
+            {
+                e.tick = GetTickCount64();
+                for (auto &it : e.items)
+                    for (auto const &p : posix)
+                        if (0 == StrCmp(it.szName, p.szName))
+                        {
+                            it.dwMode = p.dwMode;
+                            it.fIsSymlink = p.fIsSymlink;
+                            if (p.szOwner[0]) StringCchCopy(it.szOwner, ARRAYSIZE(it.szOwner), p.szOwner);
+                            if (p.szGroup[0]) StringCchCopy(it.szGroup, ARRAYSIZE(it.szGroup), p.szGroup);
+                            break;
+                        }
+                snapshot = e.items;
+                break;
+            }
+        ReleaseSRWLockExclusive(&FtpCacheLock());
+    }
+    if (!snapshot.empty())
+        FtpDiskCacheStore(site, key, snapshot.data(), (int)snapshot.size());
+}
+
+// 站点是不是 wsl 混合类型（两段式只对它生效，其余站点零开销）。
+inline BOOL FtpSiteIsWsl(PCWSTR site)
+{
+    if (!site || !site[0]) return FALSE;
+    const FTPSITE *s = FtpSiteFind(site);
+    return s && 0 == _wcsicmp(s->type, L"wsl");
+}
+
+// 两段式的第二段主体：wsl.exe 批量 stat → patch 缓存（含磁盘落盘）。
+// 失败只记日志 —— 第二段是增量美化，绝不能因为它影响第一段已经上屏的内容。
+inline void FtpWslSecondPhase(PCWSTR site, PCWSTR folder)
+{
+    if (!FtpSiteIsWsl(site)) return;
+    std::string text;
+    if (!FtpBridgeWslStat(site, folder, text))
+    {
+        ProbeLog(L"[WSL] second phase failed site='%s' path='%s'", site ? site : L"", folder ? folder : L"/");
+        return;
+    }
+    std::vector<FTPENTRY> posix;
+    if (!FtpParseWslStat(text, posix) || posix.empty())
+    {
+        ProbeLog(L"[WSL] second phase empty site='%s' path='%s'", site ? site : L"", folder ? folder : L"/");
+        return;
+    }
+    FtpCachePatchPosix(site, folder, posix);
+    ProbeLog(L"[WSL] second phase patched site='%s' path='%s' n=%u",
+             site ? site : L"", folder ? folder : L"/", (UINT)posix.size());
+}
+
 // Cache entry age check. Entries are stamped with GetTickCount64() when they
 // are STORED, which can be later than a `now` sampled earlier in the same call
 // (a fetch sits between the two). `now - tick` in ULONGLONG then underflows to
@@ -1493,6 +1639,16 @@ static DWORD WINAPI FtpPrefetchThreadProc(LPVOID p)
             FtpListForceRefresh(c->site, c->folder, warm);
         }
         ProbeLog(L"[MUT] quiet prefetch site='%s' path='%s' n=%u", c->site, c->folder, (UINT)warm.size());
+        // ── wsl 混合站点（C1 两段式）── ForceRefresh 存进缓存的是"第一段"
+        //（\\wsl$ 内容，POSIX 列为空/猜测值）。先发一次 UPDATEDIR 让内容立即上屏，
+        // 再用 wsl.exe 批量 stat 补 POSIX 元数据并 patch 缓存；线程尾部原有的
+        // UPDATEDIR 随后把列刷成真值。非 wsl 站点这两步都是零开销空操作。
+        if (FtpSiteIsWsl(c->site))
+        {
+            if (c->notifyPidl)
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, c->notifyPidl, NULL);   // 内容先行
+            FtpWslSecondPhase(c->site, c->folder);
+        }
     }
     catch (...)
     {

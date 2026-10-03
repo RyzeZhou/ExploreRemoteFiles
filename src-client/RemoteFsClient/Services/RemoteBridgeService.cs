@@ -414,6 +414,43 @@ public sealed class RemoteBridgeService : IDisposable
             return;
         }
 
+        // WSLSTAT：wsl 混合站点（Type=wsl）的两段式第二段。
+        // LIST 走 \\wsl$（9P，快，内容先出屏）；但 9P 的 POSIX 元数据全废（主机实测），
+        // mode/owner/group/symlink 必须经 wsl.exe 批量 stat —— 一次调用拿全目录（~90ms）。
+        // 扩展在 LIST 渲染后异步调这里，拿到就 patch 缓存并 UPDATEDIR：
+        // 「内容先出来，元数据稍后接上」。无状态调用，不占 _providerGate。
+        if (string.Equals(operation, "WSLSTAT", StringComparison.Ordinal))
+        {
+            string? wsSite = await reader.ReadLineAsync(token);
+            string? wsPath = await reader.ReadLineAsync(token);
+            if (string.IsNullOrWhiteSpace(wsSite) || wsPath is null)
+            {
+                await writer.WriteLineAsync("FAIL: invalid wslstat request");
+                return;
+            }
+            try
+            {
+                var connection = FindConnection(wsSite);
+                var fs = ProviderFactory.Get(connection);
+                if (fs is not WslFileSystem wsl)
+                {
+                    await writer.WriteLineAsync("FAIL: not a wsl site");
+                    return;
+                }
+                var items = wsl.ListPosixMetadata(NormalizeRemotePath(wsPath));
+                foreach (var it in items)
+                    await writer.WriteLineAsync($"POSIX\t{it.Mode}\t{it.Owner}\t{it.Group}\t{NormalizeRemotePath(wsPath).TrimEnd('/')}/{it.Name}");
+                await writer.WriteLineAsync("WSLSTAT-END");
+                _status?.ReportSite(wsSite, true);
+            }
+            catch (Exception ex)
+            {
+                await writer.WriteLineAsync($"FAIL: {ex.Message.Replace('\r', ' ').Replace('\n', ' ')}");
+                ProviderFactory.Invalidate(wsSite);
+            }
+            return;
+        }
+
         // CANCEL：让常驻服务**真的停下**同一批（batchId）还在跑的传输。
         // 触发点有两个：用户在传输队列里点「取消」；以及 Explorer 的复制对话框被取消
         //（我们的流没读完就被释放了）。只"不再读流"不够 —— 服务侧照样会把整棵树下完。

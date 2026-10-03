@@ -55,6 +55,9 @@ public static class ProviderFactory
 
     public static IRemoteFileSystem Create(ConnectionConfig config)
     {
+        // wsl：本机 WSL 混合站点（C1）—— Host 字段填发行版名，见 WslFileSystem 的说明
+        if (config.Type.Equals("wsl", StringComparison.OrdinalIgnoreCase))
+            return new WslFileSystem(config);
         return config.Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
             ? new SftpFileSystem(config)
             : new FtpFileSystem(config);

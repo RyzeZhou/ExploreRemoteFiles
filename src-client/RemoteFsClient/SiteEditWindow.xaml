@@ -21,7 +21,7 @@
 
                     <TextBlock x:Name="NameLabel"/><TextBox Grid.Column="1" x:Name="TbName"/>
                     <TextBlock x:Name="ProtocolLabel" Grid.Row="1"/>
-                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CbType" Margin="0,4" SelectionChanged="OnTypeChanged"><ComboBoxItem Content="sftp"/><ComboBoxItem Content="ftp"/><ComboBoxItem Content="ftps"/></ComboBox>
+                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CbType" Margin="0,4" SelectionChanged="OnTypeChanged"><ComboBoxItem Content="sftp"/><ComboBoxItem Content="ftp"/><ComboBoxItem Content="ftps"/><ComboBoxItem Content="wsl"/></ComboBox>
                     <TextBlock x:Name="HostLabel" Grid.Row="2"/><TextBox Grid.Row="2" Grid.Column="1" x:Name="TbHost" TextChanged="OnIdentityChanged"/>
                     <TextBlock x:Name="PortLabel" Grid.Row="3"/><TextBox Grid.Row="3" Grid.Column="1" x:Name="TbPort" TextChanged="OnIdentityChanged"/>
                     <TextBlock x:Name="UserLabel" Grid.Row="4"/><TextBox Grid.Row="4" Grid.Column="1" x:Name="TbUser" TextChanged="OnIdentityChanged"/>

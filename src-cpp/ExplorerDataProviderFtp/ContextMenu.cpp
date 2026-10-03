@@ -1966,6 +1966,12 @@ static DWORD WINAPI RefreshJobProc(LPVOID p)
     BOOL ok = FtpListForceRefresh(j->site, j->folder, fresh);
     ProbeLog(L"[REFRESH] manual site='%s' path='%s' ok=%d n=%u",
              j->site, j->folder, (int)ok, (UINT)fresh.size());
+    // wsl 混合站点（C1 两段式）：手动刷新也先让内容上屏，再补 POSIX 元数据、
+    // patch 缓存，最后再发一次 UPDATEDIR 把列刷成真值。非 wsl 站点零开销。
+    const BOOL fWsl = ok && FtpSiteIsWsl(j->site);
+    if (fWsl && j->pidl)
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, (PCIDLIST_ABSOLUTE)j->pidl, NULL);   // 内容先行
+    if (fWsl) FtpWslSecondPhase(j->site, j->folder);
     if (j->pidl)
     {
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, (PCIDLIST_ABSOLUTE)j->pidl, NULL);
