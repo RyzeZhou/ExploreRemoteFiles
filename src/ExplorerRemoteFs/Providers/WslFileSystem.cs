@@ -69,8 +69,11 @@ public sealed class WslFileSystem : IRemoteFileSystem
 
     /// <summary>执行一次 wsl.exe 命令（argv 直传，**不经 shell** —— 路径不需要引号/转义），
     /// 返回 (退出码, stdout)。执行类输出的编码由 Linux 程序决定 = UTF-8；管理类子命令
-    /// 才是 UTF-16LE（见工作区 AGENTS.md 工具坑与 wsl-probe 结论：别猜编码，看字节）。</summary>
-    private (int Code, string Stdout, string Stderr) RunWsl(string[] argv, CancellationToken token = default)
+    /// 才是 UTF-16LE（见工作区 AGENTS.md 工具坑与 wsl-probe 结论：别猜编码，看字节）。
+    /// <paramref name="timeoutSeconds"/> 默认 30s（常规操作足够）；大目录的批量 stat
+    /// 由调用方放宽——10 万条 find+stat 本身就要几十秒，30s 会把"慢"误杀成"失败"。</summary>
+    private (int Code, string Stdout, string Stderr) RunWsl(string[] argv, CancellationToken token = default,
+                                                            int timeoutSeconds = 30)
     {
         var psi = new ProcessStartInfo("wsl.exe")
         {
@@ -88,10 +91,10 @@ public sealed class WslFileSystem : IRemoteFileSystem
         using var p = Process.Start(psi) ?? throw new IOException("无法启动 wsl.exe");
         var stdoutTask = p.StandardOutput.ReadToEndAsync(token);
         var stderrTask = p.StandardError.ReadToEndAsync(token);
-        if (!p.WaitForExitAsync(token).Wait(TimeSpan.FromSeconds(30)))
+        if (!p.WaitForExitAsync(token).Wait(TimeSpan.FromSeconds(timeoutSeconds)))
         {
             try { p.Kill(entireProcessTree: true); } catch { }
-            throw new IOException($"wsl.exe 调用超时（30s）：{Distro}");
+            throw new IOException($"wsl.exe 调用超时（{timeoutSeconds}s）：{Distro}");
         }
         string stdout, stderr;
         try { stdout = stdoutTask.Result; stderr = stderrTask.Result; }
@@ -113,7 +116,7 @@ public sealed class WslFileSystem : IRemoteFileSystem
         {
             "find", path, "-mindepth", "1", "-maxdepth", "1",
             "-exec", "stat", "-c", "%A\t%U\t%G\t%n", "{}", "+"
-        }, token);
+        }, token, timeoutSeconds: 180);   // 10 万条 find+stat 要几十秒，30s 会把"慢"误杀成"失败"
         if (code != 0)
             throw new IOException($"wsl stat 失败（exit {code}）: {stderr.Trim()}");
         var result = new List<WslPosixItem>();
@@ -311,7 +314,9 @@ public sealed class WslFileSystem : IRemoteFileSystem
                 progress?.Invoke(done, total);
             }
             dst.Flush();
-            File.Move(partUnc, MapPath(remotePath), overwrite: true);
+            // 刚写完就改名：Windows 侧持有者（实测主嫌疑：AV 实时扫描刚落盘的大文件）
+            // 会报共享冲突 —— 有界退避把扫描期让过去（TASK-2026-10-04-01 取证）。
+            Utils.FileOps.MoveWithRetry(partUnc, MapPath(remotePath), token);
         }
         catch
         {

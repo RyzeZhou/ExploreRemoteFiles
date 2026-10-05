@@ -646,8 +646,11 @@ typedef struct {
     // 但用户最终看到的仍然是准确信息。
     WCHAR folder[600];
     WCHAR name[MAX_PATH];
-    HWND  dlg;                 // 页面窗口，WM_INITDIALOG 时填
+    HWND  dlg;                 // 权限页窗口，WM_INITDIALOG 时填
+    HWND  sizeDlg;             // 大小统计页窗口（C2a；两页的异步结果各回各窗口）
     volatile LONG metaReady;   // 后台线程已把元数据写回（1 = 可刷新）
+    volatile LONG duReady;     // 后台 WSLDU 已把大小统计写回（1 = 可刷新）
+    WCHAR duText[512];         // WSLDU 原始首行（"DU\t..." 或 "FAIL: ..."）
     volatile LONG refs;        // 页面 + 后台线程共同持有，归零才 free
 } PROPMETA;
 
@@ -695,6 +698,199 @@ static void MetaWarmStart(PROPMETA *pm)
     HANDLE h = CreateThread(NULL, 0, MetaWarmThread, c, 0, NULL);
     if (h) CloseHandle(h);
     else { DllRelease(); delete c; PropMetaRelease(pm); }
+}
+
+// ---- 大小统计页（C2a，仅 wsl 站点）------------------------------------------
+// 第二个属性页：大小/占用空间/实际占用/包含目录数/文件数。数据来自 erf-agent 的
+// WSLDU（经常驻服务桥接，异步取，页面先开出来），每个字段挂 tooltip 说明口径。
+// 口径速查：大小=Σ文件字节(硬链接不去重)；占用空间=Σ st_blocks×512(不去重，
+// Explorer「占用空间」口径)；实际占用=同前但 (dev,ino) 去重（du 口径）。
+#define WM_APP_ERF_DU_READY (WM_APP + 0x52)
+
+static DWORD WINAPI SizeDuWarmThread(LPVOID p)
+{
+    MetaWarmCtx *c = (MetaWarmCtx *)p;
+    PROPMETA *pm = c->pm;
+    std::string text;
+    BOOL ok = FtpBridgeWslDu(pm->site, pm->path, text);   // 允许阻塞：后台线程
+    pm->duText[0] = L'\0';
+    if (ok)
+    {
+        std::string first = text.substr(0, text.find('\n'));
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, first.c_str(), -1, NULL, 0);
+        if (wlen > 0 && (size_t)wlen <= ARRAYSIZE(pm->duText))
+            MultiByteToWideChar(CP_UTF8, 0, first.c_str(), -1, pm->duText, wlen);
+    }
+    if (!pm->duText[0])
+        StringCchCopyW(pm->duText, ARRAYSIZE(pm->duText), L"FAIL: bridge unavailable");
+    InterlockedExchange(&pm->duReady, 1);
+    if (pm->sizeDlg && IsWindow(pm->sizeDlg))
+        PostMessageW(pm->sizeDlg, WM_APP_ERF_DU_READY, 0, 0);
+    delete c;
+    PropMetaRelease(pm);
+    DllRelease();
+    return 0;
+}
+
+static void SizeDuWarmStart(PROPMETA *pm)
+{
+    MetaWarmCtx *c = new (std::nothrow) MetaWarmCtx{ pm };
+    if (!c) return;
+    PropMetaAddRef(pm);
+    DllAddRef();
+    HANDLE h = CreateThread(NULL, 0, SizeDuWarmThread, c, 0, NULL);
+    if (h) CloseHandle(h);
+    else { DllRelease(); delete c; PropMetaRelease(pm); }
+}
+
+// tooltip 文本必须是**我们持有生命周期**的存储（TTM 显示时才读指针）。
+static std::wstring g_sizeTipText[5];
+static HWND g_sizeTip = NULL;   // 页面释放时销毁（同 g_permTip 的泄漏教训）
+
+static void SizePageAttachTooltip(HWND hDlg)
+{
+    g_sizeTipText[0] = ExplorerText(L"property.sz_size",
+        L"文件内容字节数之和（普通文件；硬链接每个名字各计一次）——与资源管理器「大小」同口径。",
+        L"Sum of file content bytes (regular files; each hard-link name counted once) — same as Explorer 'Size'.");
+    g_sizeTipText[1] = ExplorerText(L"property.sz_alloc",
+        L"按分配块（st_blocks×512）计：块取整、稀疏文件如实；硬链接不去重——与资源管理器「占用空间」同口径。",
+        L"Allocated storage (st_blocks x 512): block-rounded, sparse-aware; hard links NOT deduplicated — same as Explorer 'Size on disk'.");
+    g_sizeTipText[2] = ExplorerText(L"property.sz_dedup",
+        L"与「占用空间」同口径，但按 (设备,inode) 去重硬链接——可与 du -s 对账。",
+        L"Same as 'Size on disk' but hard links deduplicated by (device,inode) — comparable to du -s.");
+    g_sizeTipText[3] = ExplorerText(L"property.sz_dirs",
+        L"包含的子目录数量（不含本目录自身）。",
+        L"Number of subdirectories (this directory itself not counted).");
+    g_sizeTipText[4] = ExplorerText(L"property.sz_files",
+        L"包含的普通文件数量。",
+        L"Number of regular files.");
+
+    if (g_sizeTip) { DestroyWindow(g_sizeTip); g_sizeTip = NULL; }
+    // owner 必须是顶层窗口（同 PermAttachInputTooltip 的 Win11 取证结论）。
+    HWND owner = GetAncestor(hDlg, GA_ROOT);
+    HWND tip = CreateWindowExW(0, TOOLTIPS_CLASSW, NULL,
+                               WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                               owner ? owner : hDlg, NULL, g_hInst, NULL);
+    if (!tip) return;
+    g_sizeTip = tip;
+    const int valueIds[5] = { IDC_SZ_SIZE_VALUE, IDC_SZ_ALLOC_VALUE, IDC_SZ_DEDUP_VALUE,
+                              IDC_SZ_DIRS_VALUE, IDC_SZ_FILES_VALUE };
+    const int labelIds[5] = { 3152, 3154, 3156, 3158, 3160 };
+    for (int k = 0; k < 5; k++)
+    {
+        for (int id : { valueIds[k], labelIds[k] })
+        {
+            HWND ctl = GetDlgItem(hDlg, id);
+            if (!ctl) continue;
+            TOOLINFOW ti = {};
+            ti.cbSize = sizeof(ti);
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = hDlg;
+            ti.uId = (UINT_PTR)ctl;
+            ti.lpszText = (PWSTR)g_sizeTipText[k].c_str();
+            SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+        }
+    }
+}
+
+// WSLDU 结果（或 FAIL）填进值框。DU v2：files/dirs/bytes/size/alloc/dedup。
+static void SizePageApplyDu(HWND hDlg)
+{
+    PROPMETA *pm = (PROPMETA *)GetWindowLongPtrW(hDlg, DWLP_USER);
+    if (!pm) return;
+    if (!InterlockedCompareExchange(&pm->duReady, 0, 0)) return;
+
+    if (0 == wcsncmp(pm->duText, L"FAIL:", 5))
+    {
+        const WCHAR *na = ExplorerText(L"property.sz_unavailable",
+            L"erf-agent 不可用（未安装或已停止）", L"erf-agent unavailable (not installed or stopped)");
+        for (int id = IDC_SZ_SIZE_VALUE; id <= IDC_SZ_FILES_VALUE; ++id)
+            SetDlgItemTextW(hDlg, id, na);
+        ProbeLog(L"[PROBE] size page: agent unavailable (%s)", pm->duText);
+        return;
+    }
+
+    WCHAR buf[512];
+    StringCchCopyW(buf, ARRAYSIZE(buf), pm->duText);
+    WCHAR *ctx = NULL;
+    WCHAR *f[7] = {};
+    int n = 0;
+    for (WCHAR *tok = wcstok_s(buf, L"\t", &ctx); tok && n < 7; tok = wcstok_s(NULL, L"\t", &ctx))
+        f[n++] = tok;
+    if (n < 4 || !f[0] || 0 != wcscmp(f[0], L"DU"))
+    {
+        ProbeLog(L"[PROBE] size page: malformed DU reply '%s'", pm->duText);
+        return;
+    }
+    auto setSz = [&](int id, const WCHAR *raw) {
+        if (!raw || raw[0] == L'\0') { SetDlgItemTextW(hDlg, id, L"-"); return; }
+        long long v = _wtoi64(raw);
+        if (v < 0) { SetDlgItemTextW(hDlg, id, L"-"); return; }   // 老 agent 缺列
+        WCHAR out[96];
+        ErfFormatSizeWithExact((ULONGLONG)v, FALSE, out, ARRAYSIZE(out));
+        SetDlgItemTextW(hDlg, id, out);
+    };
+    setSz(IDC_SZ_SIZE_VALUE,  n > 4 ? f[4] : L"-1");   // 大小
+    setSz(IDC_SZ_ALLOC_VALUE, n > 5 ? f[5] : L"-1");   // 占用空间
+    setSz(IDC_SZ_DEDUP_VALUE, n > 6 ? f[6] : L"-1");   // 实际占用
+    WCHAR num[32];
+    StringCchPrintfW(num, ARRAYSIZE(num), L"%lld", f[2] ? _wtoi64(f[2]) : -1);
+    SetDlgItemTextW(hDlg, IDC_SZ_DIRS_VALUE, num);
+    StringCchPrintfW(num, ARRAYSIZE(num), L"%lld", f[1] ? _wtoi64(f[1]) : -1);
+    SetDlgItemTextW(hDlg, IDC_SZ_FILES_VALUE, num);
+}
+
+static INT_PTR CALLBACK SizePageProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+    {
+        PROPMETA *pm = (PROPMETA *)((LPPROPSHEETPAGE)lp)->lParam;
+        if (!pm) return FALSE;
+        SetWindowLongPtrW(hDlg, DWLP_USER, (LONG_PTR)pm);
+        pm->sizeDlg = hDlg;
+        SetDlgItemTextW(hDlg, 3150, ExplorerText(L"property.name", L"名称：", L"Name:"));
+        SetDlgItemTextW(hDlg, 3152, ExplorerText(L"property.size", L"大小：", L"Size:"));
+        SetDlgItemTextW(hDlg, 3154, ExplorerText(L"property.sz_on_disk", L"占用空间：", L"Size on disk:"));
+        SetDlgItemTextW(hDlg, 3156, ExplorerText(L"property.sz_actual", L"实际占用：", L"Actual (dedup):"));
+        SetDlgItemTextW(hDlg, 3158, ExplorerText(L"property.sz_folders", L"包含目录：", L"Folders:"));
+        SetDlgItemTextW(hDlg, 3160, ExplorerText(L"property.sz_files", L"包含文件：", L"Files:"));
+        SizePageAttachTooltip(hDlg);
+        SetDlgItemTextW(hDlg, IDC_SZ_NAME_VALUE, pm->path);
+        if (InterlockedCompareExchange(&pm->duReady, 0, 0))
+            SizePageApplyDu(hDlg);                 // 线程已先回来（罕见）
+        else
+        {
+            const WCHAR *wait = ExplorerText(L"property.sz_pending",
+                L"计算中…（erf-agent 遍历统计）", L"Calculating… (erf-agent walk)");
+            for (int id = IDC_SZ_SIZE_VALUE; id <= IDC_SZ_FILES_VALUE; ++id)
+                SetDlgItemTextW(hDlg, id, wait);
+            SizeDuWarmStart(pm);
+        }
+        return TRUE;
+    }
+    case WM_APP_ERF_DU_READY:
+        SizePageApplyDu(hDlg);
+        return TRUE;
+    case WM_CTLCOLORSTATIC:
+    {
+        // 值框（奇数 ID）画成对话框底色：观感是文本，实际可选中复制（同权限页）。
+        int id = GetDlgCtrlID((HWND)lp);
+        if (id >= IDC_SZ_NAME_VALUE && id <= IDC_SZ_FILES_VALUE && (id & 1))
+        {
+            SetBkMode((HDC)wp, TRANSPARENT);
+            LRESULT bg = SendMessageW(hDlg, WM_CTLCOLORDLG, wp, (LPARAM)hDlg);
+            return bg ? bg : (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+        }
+        return FALSE;
+    }
+    case WM_DESTROY:
+        if (g_sizeTip) { DestroyWindow(g_sizeTip); g_sizeTip = NULL; }
+        break;
+    }
+    return FALSE;
 }
 
 // FTP/FTPS have no standard owner/group mutation. SFTP can issue SETSTAT;
@@ -3782,6 +3978,32 @@ public:
         if (!added)
         {
             DestroyPropertySheetPage(hPage);
+        }
+        // C2a：wsl 站点追加「大小统计」页（大小/占用空间/实际占用/包含计数，
+        // 数据来自 erf-agent 的 WSLDU，页面内异步取）。非 wsl 站点零开销不添加。
+        // 引用：pm 初始 refs=1 对应本（权限）页；第二页加一份，各自 PSPCB_RELEASE
+        // 时释放（DestroyPropertySheetPage 也会触发 release，页面加挂失败不漏）。
+        if (added && FtpSiteIsWsl(sel.site))
+        {
+            PropMetaAddRef(pm);
+            PROPSHEETPAGE psp2 = {};
+            psp2.dwSize = sizeof(psp2);
+            psp2.dwFlags = PSP_USECALLBACK | PSP_USETITLE;
+            psp2.pszTitle = ExplorerText(L"property.sz_tab", L"大小统计", L"Sizes");
+            psp2.hInstance = g_hInst;
+            psp2.pszTemplate = MAKEINTRESOURCEW(IDD_SIZEPAGE);
+            psp2.pfnDlgProc = SizePageProc;
+            psp2.lParam = (LPARAM)pm;
+            psp2.pfnCallback = PermPageCallback;
+            HPROPSHEETPAGE hPage2 = CreatePropertySheetPage(&psp2);
+            if (!hPage2)
+            {
+                PropMetaRelease(pm);   // 页面没建成，callback 不会跑，这里还引用
+            }
+            else if (!pfnAddPage(hPage2, lParam))
+            {
+                DestroyPropertySheetPage(hPage2);   // 触发 PSPCB_RELEASE → 正常还引用
+            }
         }
         return S_OK;
     }

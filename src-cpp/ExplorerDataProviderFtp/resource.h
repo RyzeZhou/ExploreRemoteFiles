@@ -52,6 +52,15 @@
 #define IDD_SITEPAGE                     4003
 #define IDD_SITEBOX                      4004
 #define IDD_COPYBOX                      4007
+#define IDD_SIZEPAGE                     4008   // wsl 大小统计页（C2a，仅 wsl 站点添加）
+
+// 大小统计页控件：标签 3150/3152/…（偶数），值框 3151/3153/…（奇数，只读 EDIT 可复制）
+#define IDC_SZ_NAME_VALUE                3151
+#define IDC_SZ_SIZE_VALUE                3153   // 大小：Σ 普通文件字节数（硬链接不去重）
+#define IDC_SZ_ALLOC_VALUE               3155   // 占用空间：Σ st_blocks×512（不去重，Explorer 口径）
+#define IDC_SZ_DEDUP_VALUE               3157   // 实际占用：同上但 (dev,ino) 去重（du 口径）
+#define IDC_SZ_DIRS_VALUE                3159   // 目录数（不含根）
+#define IDC_SZ_FILES_VALUE               3161   // 文件数
 
 #define IDC_COPY_SOURCE_LABEL             4101
 #define IDC_COPY_SOURCE                   4102

@@ -1012,6 +1012,44 @@ try
         // MRU 记录 + 到点触发静默重验（无变化只续期、有变化才刷视图）。
         FtpMruTouch(m_szSiteName, m_szRemotePath, m_pidl);
         FtpMruPassIfDue();
+        // ── wsl 站点：按"加载耗时"决定是否值得缓存（2026-10-03 拍板）──────────
+        // 快目录不缓存：每次枚举实时 LIST（2 秒去抖吸收短时重枚举），保持"本地
+        // 存储体验"；加载耗时 ≥ WslCacheWorthyMs（默认 1s，注册表可调）的目录
+        // 才值得缓存，之后走与远程站点相同的缓存路径（TTL/超龄重验），POSIX
+        // 元数据一并进缓存——大目录自然落进两段式。worthy 集合是会话内的；
+        // 磁盘上有快照 = 上个会话认定它值得缓存，首屏照常吃 + 超龄重验。
+        // 上限 2.5s：发行版冷启动时放弃同步；已有旧快照则保它上屏、由重验刷新。
+        if (FtpSiteIsWsl(m_szSiteName) && !FtpWslIsCacheWorthy(m_szSiteName, m_szRemotePath) &&
+            (!haveSnap || snapAgeMs > 2000))
+        {
+            ULONGLONG liveStart = GetTickCount64();
+            std::vector<FTPENTRY> live;
+            if (FtpListForceRefreshBounded(m_szSiteName, m_szRemotePath, live, 2500))
+            {
+                ULONGLONG liveElapsed = GetTickCount64() - liveStart;
+                snapshot = std::move(live);
+                haveSnap = TRUE;
+                snapAgeMs = 0;
+                if (FtpWslCacheWorthyMs() > 0 && liveElapsed >= FtpWslCacheWorthyMs())
+                {
+                    FtpWslMarkCacheWorthy(m_szSiteName, m_szRemotePath);
+                    ProbeLog(L"[ENUM] wsl cache-worthy site='%s' path='%s' elapsed=%llums",
+                             m_szSiteName, m_szRemotePath, liveElapsed);
+                }
+                ProbeLog(L"[ENUM] wsl live site='%s' path='%s' n=%u elapsed=%llums",
+                         m_szSiteName, m_szRemotePath, (UINT)snapshot.size(), liveElapsed);
+            }
+            else if (!haveSnap)
+            {
+                ProbeLog(L"[ENUM] wsl live miss site='%s' path='%s' -> fallback placeholder",
+                         m_szSiteName, m_szRemotePath);
+            }
+            else
+            {
+                ProbeLog(L"[ENUM] wsl live failed, keep snapshot site='%s' path='%s' n=%u ageMs=%llu",
+                         m_szSiteName, m_szRemotePath, (UINT)snapshot.size(), snapAgeMs);
+            }
+        }
         if (!haveSnap)
         {
             // Cold: never touch the network on the shell UI thread.
@@ -1041,12 +1079,18 @@ try
             // F5/重开目录不再是"只刷 UI"。重枚举后快照是新的，不会循环触发。
             // 重验秒数可在设置里改，0 = 关闭自动重验（严格 WinSCP 模式，只靠手动刷新/MRU）。
             ULONGLONG rvMs = FtpCacheRevalidateMs();
+            BOOL queuedFull = FALSE;
             if (rvMs && snapAgeMs > rvMs)
             {
                 ProbeLog(L"[ENUM] warm-but-stale site='%s' path='%s' n=%u ageMs=%llu -> background revalidate",
                          m_szSiteName, m_szRemotePath, (UINT)snapshot.size(), snapAgeMs);
                 FtpPrefetchQuiet(m_szSiteName, m_szRemotePath, m_pidl);
+                queuedFull = TRUE;      // 全量预取自带 wsl 第二段，别再起 meta-only 重复跑
             }
+            // wsl 第二段（meta-only）：真实条目已上屏，后台静默补 POSIX（到了 patch
+            // 内存+磁盘缓存并 UPDATEDIR 一次）。快照已有真值（owner 非空）就零开销。
+            if (!queuedFull && FtpSiteIsWsl(m_szSiteName) && FtpSnapshotNeedsPosix(snapshot))
+                FtpPrefetchQuiet(m_szSiteName, m_szRemotePath, m_pidl, TRUE);
             // Warm cache: refresh the ParseDisplayName identity snapshot and
             // pre-seed the enumerator so Initialize() does not re-fetch.
             m_recentItems.clear();

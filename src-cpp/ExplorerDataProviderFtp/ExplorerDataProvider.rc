@@ -164,6 +164,27 @@ BEGIN
     AUTOCHECKBOX    "Recursive (subdirs)", 3023, 108, 203, 122, 10
 END
 
+// wsl 大小统计页（C2a）：标签文本运行时用 ExplorerText 覆盖（模板保持 ASCII）。
+// 值框是只读 EDIT（可选中复制、无边框扁平化），与权限页同款。
+IDD_SIZEPAGE DIALOGEX 0, 0, 240, 96
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Sizes"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Name:", 3150, 12, 6, 72, 10
+    EDITTEXT        3151, 88, 6, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+    LTEXT           "Size:", 3152, 12, 20, 72, 10
+    EDITTEXT        3153, 88, 20, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+    LTEXT           "Size on disk:", 3154, 12, 34, 72, 10
+    EDITTEXT        3155, 88, 34, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+    LTEXT           "Actual (dedup):", 3156, 12, 48, 72, 10
+    EDITTEXT        3157, 88, 48, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+    LTEXT           "Folders:", 3158, 12, 62, 72, 10
+    EDITTEXT        3159, 88, 62, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+    LTEXT           "Files:", 3160, 12, 76, 72, 10
+    EDITTEXT        3161, 88, 76, 142, 12, ES_AUTOHSCROLL | ES_READONLY | NOT WS_BORDER
+END
+
 // Read-only connection info page for a saved site (site-picker level 0).
 IDD_SITEPAGE DIALOGEX 0, 0, 220, 112
 STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD | WS_DISABLED | WS_CAPTION
