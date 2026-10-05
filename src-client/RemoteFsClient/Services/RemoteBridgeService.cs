@@ -437,16 +437,63 @@ public sealed class RemoteBridgeService : IDisposable
                     await writer.WriteLineAsync("FAIL: not a wsl site");
                     return;
                 }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 var items = wsl.ListPosixMetadata(NormalizeRemotePath(wsPath));
+                // 一次 Write 而不是逐行 WriteLineAsync：扩展侧拿到的是单块数据，
+                // 读循环一轮就能收完（逐行写会把每条目拖进一轮调度，74 条实测 2.4s）。
+                var tail = NormalizeRemotePath(wsPath).TrimEnd('/');
+                var outText = new System.Text.StringBuilder(items.Count * 64);
                 foreach (var it in items)
-                    await writer.WriteLineAsync($"POSIX\t{it.Mode}\t{it.Owner}\t{it.Group}\t{NormalizeRemotePath(wsPath).TrimEnd('/')}/{it.Name}");
-                await writer.WriteLineAsync("WSLSTAT-END");
+                    outText.Append("POSIX\t").Append(it.Mode).Append('\t').Append(it.Owner).Append('\t')
+                           .Append(it.Group).Append('\t').Append(tail).Append('/').Append(it.Name).Append('\n');
+                outText.Append("WSLSTAT-END").Append('\n');
+                await writer.WriteAsync(outText.ToString());
+                await writer.FlushAsync();
+                Log($"wslstat site={wsSite} path={wsPath} n={items.Count} elapsed={sw.ElapsedMilliseconds}ms");
                 _status?.ReportSite(wsSite, true);
             }
             catch (Exception ex)
             {
                 await writer.WriteLineAsync($"FAIL: {ex.Message.Replace('\r', ' ').Replace('\n', ' ')}");
                 ProviderFactory.Invalidate(wsSite);
+            }
+            return;
+        }
+
+        // WSLDU：erf-agent（C2a）的 DU 统计，属性页「大小统计」页的数据源。
+        // 直接走 WslAgentClient（不经 Provider，不占 _providerGate，与 WSLSTAT 同为
+        // 无状态查询）；agent 不可达/令牌缺失 → FAIL，扩展侧属性页显示降级提示。
+        if (string.Equals(operation, "WSLDU", StringComparison.Ordinal))
+        {
+            string? duSite = await reader.ReadLineAsync(token);
+            string? duPath = await reader.ReadLineAsync(token);
+            if (string.IsNullOrWhiteSpace(duSite) || duPath is null)
+            {
+                await writer.WriteLineAsync("FAIL: invalid wsldu request");
+                return;
+            }
+            var duConn = FindConnection(duSite);
+            if (duConn is null || !string.Equals(duConn.Type, "wsl", StringComparison.OrdinalIgnoreCase))
+            {
+                await writer.WriteLineAsync("FAIL: not a wsl site");
+                return;
+            }
+            try
+            {
+                var agent = new WslAgentClient(duConn.Host.Trim());
+                if (!agent.EnsureRunning())
+                {
+                    await writer.WriteLineAsync("FAIL: erf-agent 不可达（未安装或未启动；见 src-agent/install-agent.ps1）");
+                    return;
+                }
+                var du = agent.Du(NormalizeRemotePath(duPath));
+                await writer.WriteLineAsync($"DU\t{du.Files}\t{du.Dirs}\t{du.BytesDu}\t{du.SizeFiles}\t{du.AllocFiles}\t{du.AllocDedup}");
+                await writer.WriteLineAsync("DU-END");
+                _status?.ReportSite(duSite, true);
+            }
+            catch (Exception ex)
+            {
+                await writer.WriteLineAsync($"FAIL: {ex.Message.Replace('\r', ' ').Replace('\n', ' ')}");
             }
             return;
         }
@@ -749,7 +796,8 @@ public sealed class RemoteBridgeService : IDisposable
             cancellation.Token.ThrowIfCancellationRequested();
             if (job.AtomicLocal)
             {
-                try { File.Move(fetchPath, localPath, overwrite: true); }
+                // 同上传侧：刚下完就改名会撞 AV 实时扫描的共享冲突，退避重试让过扫描期。
+                try { FileOps.MoveWithRetry(fetchPath, localPath, cancellation.Token); }
                 catch (Exception ex)
                 {
                     try { File.Delete(fetchPath); } catch { }
@@ -1522,7 +1570,39 @@ public sealed class RemoteBridgeService : IDisposable
                 if (string.IsNullOrWhiteSpace(remotePath)) remotePath = "/";
                 var text = new StringBuilder();
                 var fs = ProviderFactory.Get(connection);
-                foreach (var entry in fs.List(remotePath))
+                var entries = fs.List(remotePath);
+                // ── wsl 站点"本地体验"（2026-10-03 拍板）────────────────────────
+                // 小目录（≤2000 条）把 POSIX 元数据**内联**进 LIST 响应：一次请求全量
+                // 返回（与 SFTP 同形态），视图无需第二段——这是 wsl 实时模式的体验
+                // 核心。大目录内联的 wsl.exe 代价太高（逐条 stat 线性涨），维持内容
+                // 先行 + 后台 meta-only。内联失败不拦列表（第二段本来就是美化）。
+                if (fs is WslFileSystem wslFs && entries.Count <= 2000)
+                {
+                    try
+                    {
+                        var posix = wslFs.ListPosixMetadata(remotePath)
+                                         .GroupBy(p => p.Name).ToDictionary(g => g.Key, g => g.First());
+                        entries = entries.Select(e =>
+                        {
+                            if (!posix.TryGetValue(e.Name, out var p)) return e;
+                            return new RemoteEntry
+                            {
+                                Name = e.Name, Path = e.Path, IsDirectory = e.IsDirectory,
+                                IsSymlink = p.Mode.StartsWith("l", StringComparison.Ordinal),
+                                Mode = p.Mode, Owner = p.Owner, Group = p.Group,
+                                Uid = e.Uid, Gid = e.Gid, Size = e.Size,
+                                LastWriteTime = e.LastWriteTime,
+                                ServerUtcOffsetMinutes = e.ServerUtcOffsetMinutes,
+                                SymlinkTarget = e.SymlinkTarget,
+                            };
+                        }).ToList();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"wsl inline posix skipped site='{connection.Name}' path='{remotePath}': {ex.Message}");
+                    }
+                }
+                foreach (var entry in entries)
                 {
                     var mode = string.IsNullOrEmpty(entry.ModeDisplay) ? (entry.IsDirectory ? "drwxr-xr-x" : "-rw-r--r--") : entry.ModeDisplay;
                     var mtime = entry.LastWriteTime.HasValue ? new DateTimeOffset(entry.LastWriteTime.Value.ToUniversalTime()).ToUnixTimeSeconds().ToString() : "0";
@@ -1537,8 +1617,14 @@ public sealed class RemoteBridgeService : IDisposable
                 text.AppendLine("BRIDGE-END");
                 var listingText = text.ToString();
                 // 每次真实 LIST 成功后记进持久缓存：同一条 erf: 地址下次直达就不用再走网络。
-                using (var db = OpenCacheDb())
-                    StoreBridgeListing(db, connection.Name, remotePath, listingText);
+                // wsl 站点（实时模式，2026-10-03 拍板）不落持久列表缓存——本地体验 =
+                // 每次都是活的，缓存会让它失去"本地存储体验"。
+                // 大目录防卡死：10 万文件 ≈ 15MB 文本，逐次写 sqlite 会拖慢 LIST 响应
+                //（wsl 同步枚举路径就在等它）并让缓存库无谓膨胀。超 8MB 的快照不持久化
+                //（erf: 直达冷启动对这种目录退化为重 LIST，可接受）。
+                if (!(fs is WslFileSystem) && listingText.Length <= 8 * 1024 * 1024)
+                    using (var db = OpenCacheDb())
+                        StoreBridgeListing(db, connection.Name, remotePath, listingText);
                 return listingText;
             }
             finally { _providerGate.Release(); }
