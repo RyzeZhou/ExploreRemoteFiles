@@ -17,9 +17,14 @@ public static class SiteGate
     private static readonly object Gate = new();
     private static readonly Dictionary<string, Semaphore> Slots = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>每站点上限。默认 3 —— 与 WinSCP/FileZilla 的默认并发量同一量级：
-    /// 单连接跑不满宽带、而 SSH 服务器普遍限制会话数，3 是吞吐与服务端限制之间的折中。
-    /// 环境变量 ERF_SITE_CONCURRENCY 可覆盖（1–16，越界回默认）。</summary>
+    /// <summary>每站点上限。默认 3（口径见 <see cref="TransferConcurrency.MaxPerSite"/>）。
+    /// 读取顺序：<b>环境变量 ERF_SITE_CONCURRENCY &gt; 注册表设置 &gt; 默认 3</b>。
+    /// 环境变量优先是留给运维/排障的后门（改注册表要开设置窗口；env 改完重开进程即生效），
+    /// 正常用户走 GUI 设置页。越界（不在 1–16）一律回默认。
+    ///
+    /// 注意这是 <b>static readonly</b>：进程内只读一次（信号量按它 new 命名对象，
+    /// 热改会与已创建的槽位不一致）。要换值得重开常驻服务/CLI —— 这是刻意的，
+    /// 改并发数不该让正在跑的传输半途换预算。</summary>
     public static int MaxPerSite { get; } = ReadMax();
 
     private static int ReadMax()
@@ -31,7 +36,7 @@ public static class SiteGate
                 return n;
         }
         catch { }
-        return 3;
+        return TransferConcurrency.MaxPerSite;
     }
 
     /// <summary>拿一个站点槽位；没有空闲就阻塞等待（后台传输排队是正常语义）。

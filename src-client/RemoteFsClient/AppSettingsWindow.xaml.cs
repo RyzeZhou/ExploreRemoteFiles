@@ -31,6 +31,8 @@ public partial class AppSettingsWindow : Window
         MruCheck.IsChecked = Settings.MruRevalidate;
         MruIntervalBox.Text = Settings.MruIntervalSeconds.ToString();
         MruMaxBox.Text = Settings.MruMaxDirs.ToString();
+        TransfersPerSiteBox.Text = Settings.MaxTransfersPerSite.ToString();
+        FilesPerBatchBox.Text = Settings.MaxFilesPerBatch.ToString();
         ExplorerLanguageBox.SelectedValue = Settings.ExplorerLanguage;
         ServiceLanguageBox.SelectedValue = Settings.ServiceLanguage;
         DefaultViewBox.SelectedValue = Settings.DefaultViewMode;
@@ -110,6 +112,19 @@ public partial class AppSettingsWindow : Window
         TicketModeCheck.Content = Ui.IsEnglish
             ? "Ctrl+C creates a transfer ticket (.erfdl) instead of copying the files"
             : "Ctrl+C 只产出一张「传输票据」(.erfdl)，不复制文件本体";
+        TransfersPerSiteLabel.Text = Ui.IsEnglish ? "Transfers per site (1-16)" : "每站点并发任务数（1-16）";
+        FilesPerBatchLabel.Text = Ui.IsEnglish ? "Files per batch (1-32)" : "批量内并发文件数（1-32）";
+        ConcurrencyHintText.Text = Ui.IsEnglish
+            ? "Two independent limits. 'Transfers per site' caps how many separate jobs run at once "
+              + "(one job = one file or one whole folder tree). 'Files per batch' caps how many files "
+              + "inside one tree transfer in parallel — raise it when a single connection can't saturate "
+              + "the link, but too high can hit the server's per-user session limit.\n\n"
+              + "1 disables that level of concurrency (serial). Changes take effect for newly started "
+              + "transfers; running ones keep their current budget."
+            : "这是两个独立的限制：「每站点并发任务数」限制同时进行的任务数（一个任务 = 一个文件或一整棵目录树）；"
+              + "「批量内并发文件数」限制一棵树里同时传几份文件 —— 单连接跑不满带宽时调大它，但调太高可能撞上"
+              + "服务器的单用户会话数上限。\n\n"
+              + "填 1 即关闭该层并发（串行）。改动对**新发起**的传输生效，正在跑的传输保持原预算不变。";
         TicketModeHint.Text = Ui.IsEnglish
             ? "Remote\u2192local: Ctrl+C in a remote folder puts a small .erfdl file on the clipboard. Paste it anywhere, move it where you want the data to land, then double-click it \u2014 the download starts into the ticket's own folder. The ticket carries only an id; the file list and paths stay in the local database."
             : "远程\u2192本地：在远程文件夹里 Ctrl+C，剪贴板上是一张小票据。粘贴到任意位置，把它移到你想让数据落地的地方，再双击 —— 就会下载到「票据当前所在目录」。票据里只有一个编号，文件清单与路径只存在本地数据库。";
@@ -224,6 +239,11 @@ public partial class AppSettingsWindow : Window
     private static int ParseInt(string text, int fallback) =>
         int.TryParse(text.Trim(), out int v) ? v : fallback;
 
+    /// <summary>把用户输入夹到合法区间。并发数是共享预算，越界值会让 SiteGate 的命名
+    /// 信号量与实际请求数不一致（Named 构造直接抛），所以必须在写盘前夹住，
+    /// 不能等到传输时才失败。</summary>
+    private static int Clamp(int v, int min, int max) => v < min ? min : (v > max ? max : v);
+
     private void OnSave(object sender, RoutedEventArgs e)
     {        Settings.WinScpPath = WinScpPathBox.Text.Trim();
         Settings.MetadataCachePath = MetadataCachePathBox.Text.Trim();
@@ -237,6 +257,8 @@ public partial class AppSettingsWindow : Window
         Settings.MruRevalidate = MruCheck.IsChecked == true;
         Settings.MruIntervalSeconds = ParseInt(MruIntervalBox.Text, Settings.MruIntervalSeconds);
         Settings.MruMaxDirs = ParseInt(MruMaxBox.Text, Settings.MruMaxDirs);
+        Settings.MaxTransfersPerSite = Clamp(ParseInt(TransfersPerSiteBox.Text, Settings.MaxTransfersPerSite), 1, 16);
+        Settings.MaxFilesPerBatch = Clamp(ParseInt(FilesPerBatchBox.Text, Settings.MaxFilesPerBatch), 1, 32);
         Settings.ExplorerLanguage = (ExplorerLanguageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "zh-CN";
         Settings.ServiceLanguage = (ServiceLanguageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "zh-CN";
         Settings.DefaultViewMode = (DefaultViewBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "details";
@@ -246,6 +268,10 @@ public partial class AppSettingsWindow : Window
         try
         {
             Settings.Save();
+            // 并发预算在读取侧有 30s 进程内缓存；用户刚点保存就让下一次读刷新，
+            // 免得"改了没反应"要等半分钟（本进程内 SiteGate.MaxPerSite 是
+            // static readonly，新预算对**新发起**的传输自然生效）。
+            ExplorerRemoteFs.Utils.TransferConcurrency.InvalidateCache();
             DialogResult = true;
         }
         catch (Exception ex)

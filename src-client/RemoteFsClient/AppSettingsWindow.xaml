@@ -103,7 +103,9 @@
                 <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
                 <TextBlock x:Name="DownloadDirLabel" VerticalAlignment="Center"/>
                 <TextBox x:Name="DownloadDirBox" Grid.Column="1" Margin="0,4,8,0"/>
@@ -113,6 +115,13 @@
                            Foreground="#666" Margin="0,14,0,0" VerticalAlignment="Top"/>
                 <TextBlock x:Name="TicketModeHint" Grid.Row="3" Grid.ColumnSpan="3" TextWrapping="Wrap"
                            Foreground="#666" Margin="0,6,0,0" VerticalAlignment="Top"/>
+                <!-- 传输并发：站点任务数 + 批量内文件数（两个维度，缺一不可） -->
+                <TextBlock x:Name="TransfersPerSiteLabel" Grid.Row="4" VerticalAlignment="Center" Margin="0,18,0,0"/>
+                <TextBox x:Name="TransfersPerSiteBox" Grid.Row="4" Grid.Column="1" Margin="0,18,8,0"/>
+                <TextBlock x:Name="FilesPerBatchLabel" Grid.Row="5" VerticalAlignment="Center" Margin="0,10,0,0"/>
+                <TextBox x:Name="FilesPerBatchBox" Grid.Row="5" Grid.Column="1" Margin="0,10,8,0"/>
+                <TextBlock x:Name="ConcurrencyHintText" Grid.Row="6" Grid.ColumnSpan="3" TextWrapping="Wrap"
+                           Foreground="#666" Margin="0,10,0,0" VerticalAlignment="Top"/>
             </Grid>
 
             <!-- 文件关联 -->

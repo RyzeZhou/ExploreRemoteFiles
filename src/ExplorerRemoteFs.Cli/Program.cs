@@ -455,11 +455,23 @@ static void DownloadTreeTracked(IRemoteFileSystem fs, string server, string remo
 {
     using var gate = SiteGate.Acquire(server);   // 站点级并发上限：整棵树占一个槽位
     JobReporter.Begin("download", server, localDir, remoteDir, total);
-    long done = 0;
+
+    int filePar = Math.Max(1, TransferConcurrency.MaxFilesPerBatch);
+    // 进度累加器：必须是**字段**才能被 lambda 捕获并 Interlocked（ref 参数不能
+    // 指向闭包里的局部变量）。串行时同样走它，语义与旧版一致。
+    var doneBox = new ProgressCounter();
     bool ok = true;
-    string failure = "";
     var failures = new List<string>();
-    foreach (var f in files)
+    var failureLock = new object();
+
+    // 文件级并发：单流跑不满宽带（延迟/Nagle 限制），这是批量吞吐的主要杠杆。
+    // 三个必须守住的语义（与串行版逐条对齐）：
+    //   ① 进度按"各文件已传字节"区间推进，单调不倒退（并发下两个文件抢同一段
+    //      会让进度条跳变）；
+    //   ② 单文件失败不 break 整棵树（权限/瞬时网络/本地磁盘），半成品必须删掉，
+    //      否则下次续传会把它当成已有数据；
+    //   ③ .rfs-part 临时名 + 完成后改名——扩展一看到文件就开始读，绝不能读到半截。
+    void OneFile((string Remote, string Rel, long Size) f)
     {
         string localPath = Path.Combine(localDir, f.Rel.Replace('/', Path.DirectorySeparatorChar));
         string tmp = localPath + ".rfs-part";
@@ -471,12 +483,14 @@ static void DownloadTreeTracked(IRemoteFileSystem fs, string server, string remo
             // extension starts reading a file as soon as it appears, so it must
             // never observe a half-written one.
             try { File.Delete(tmp); } catch { }
-            long baseDone = done;
+            long baseDone = doneBox.Value;
             fs.Download(f.Remote, tmp, (d, _) => JobReporter.Progress(baseDone + d, total, f.Rel));
             try { File.Delete(localPath); } catch { }
             File.Move(tmp, localPath);
-            done = baseDone + f.Size;
-            JobReporter.Progress(done, total, f.Rel);
+            // 收尾把累计推过本文件完整大小（下载回调的最后一帧通常已等于它，
+            // 但续传/空文件等边界不保证，这里幂等补齐）。
+            doneBox.Advance(f.Size);
+            JobReporter.Progress(doneBox.Value, total, f.Rel);
         }
         catch (Exception ex)
         {
@@ -485,16 +499,30 @@ static void DownloadTreeTracked(IRemoteFileSystem fs, string server, string remo
             // 否则下次续传会把它当成已有数据。
             ok = false;
             try { File.Delete(tmp); } catch { }
-            failures.Add($"{f.Rel}: {ex.Message}");
+            lock (failureLock) failures.Add($"{f.Rel}: {ex.Message}");
             JobReporter.Note($"getr FAIL {f.Remote}: {ex.Message}");
         }
     }
-    if (failures.Count > 0)
+
+    if (filePar == 1 || files.Count <= 1)
     {
-        failure = $"{failures.Count}/{files.Count} failed: " + string.Join("; ", failures.Take(5))
-                  + (failures.Count > 5 ? $" (+{failures.Count - 5} more)" : "");
-        JobReporter.Note($"getr PARTIAL: {failure}");
+        foreach (var f in files) OneFile(f);   // 串行（历史行为，1 = 无额外并发开销）
     }
+    else
+    {
+        // 并发度不再叠加站点预算：整棵树已经占满 1 个 SiteGate 槽位，这里只是
+        // 把树内的文件摊到多流上（同一个 SFTP 连接池内的多条流）。
+        Parallel.ForEach(files,
+            new ParallelOptions { MaxDegreeOfParallelism = filePar },
+            OneFile);
+    }
+
+    // 汇总失败摘要：End() 的第二参要的是「整体说明」，全成功时给空串。
+    string failure = failures.Count > 0
+        ? $"{failures.Count}/{files.Count} failed: " + string.Join("; ", failures.Take(5))
+          + (failures.Count > 5 ? $" (+{failures.Count - 5} more)" : "")
+        : "";
+    if (failures.Count > 0) JobReporter.Note($"getr PARTIAL: {failure}");
     JobReporter.End(ok, failure);
 }
 
@@ -730,6 +758,23 @@ static void CmdPut(string[] args)
         Console.Error.WriteLine($"FAIL: {ex.Message}");
         ProviderFactory.Invalidate(conn.Name);
         Environment.Exit(2);
+    }
+}
+
+/// <summary>并发安全的累计字节计数器。批量传输里多个文件流同时推进总进度，
+/// 用字段 + Interlocked 而不是局部变量（局部变量无法被 lambda 以 ref 捕获）。
+/// 只增不减——进度条必须单调，不能因并发回调交错而倒退。</summary>
+internal sealed class ProgressCounter
+{
+    private long _value;
+
+    public long Value => Interlocked.Read(ref _value);
+
+    /// <summary>把累计值推进 <paramref name="delta"/> 字节（非正数忽略）。</summary>
+    public void Advance(long delta)
+    {
+        if (delta <= 0) return;
+        Interlocked.Add(ref _value, delta);
     }
 }
 

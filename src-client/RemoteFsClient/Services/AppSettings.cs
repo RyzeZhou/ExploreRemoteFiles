@@ -51,6 +51,17 @@ public sealed class AppSettings
     /// <summary>MRU 最多跟踪几个目录。注册表值：MruMaxDirs（DWORD）。</summary>
     public int MruMaxDirs { get; set; } = 8;
 
+    /// <summary>每个站点同时进行的传输<strong>任务</strong>数（1–16，默认 3）。一个任务 = 一个
+    /// 文件或一整棵目录树。与 CLI / 服务共用的 SiteGate 读同一个注册表值
+    /// <c>MaxTransfersPerSite</c>（DWORD）；环境变量 ERF_SITE_CONCURRENCY 优先级更高（运维后门）。</summary>
+    public int MaxTransfersPerSite { get; set; } = 3;
+
+    /// <summary>批量操作（整棵目录树）内同时传输的<strong>文件</strong>数（1–32，默认 4）。
+    /// 注册表值：<c>MaxFilesPerBatch</c>（DWORD）。1 = 串行（历史行为）。
+    /// 与上面是<strong>两个维度</strong>：前者限"同时几棵树 / 几个单文件"，后者限"一棵树里
+    /// 几份文件同时传"。只有前者没有后者，批量吞吐提不上去（单流跑不满带宽）。</summary>
+    public int MaxFilesPerBatch { get; set; } = 4;
+
     public static string DefaultMetadataCachePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExplorerRemoteFs", "MetadataCache");
     public static string DefaultFileCachePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExplorerRemoteFs", "FileCache");
     public static string DefaultDownloadDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
@@ -80,6 +91,8 @@ public sealed class AppSettings
                 MruRevalidate = Convert.ToInt32(key?.GetValue("MruRevalidate") ?? 1) != 0,
                 MruIntervalSeconds = ClampInt(key?.GetValue("MruIntervalSeconds"), 120, 30, 3600),
                 MruMaxDirs = ClampInt(key?.GetValue("MruMaxDirs"), 8, 1, 32),
+                MaxTransfersPerSite = ClampInt(key?.GetValue("MaxTransfersPerSite"), 3, 1, 16),
+                MaxFilesPerBatch = ClampInt(key?.GetValue("MaxFilesPerBatch"), 4, 1, 32),
             };
         }
         catch { return new AppSettings(); }
@@ -111,6 +124,8 @@ public sealed class AppSettings
         key.SetValue("MruRevalidate", MruRevalidate ? 1 : 0, RegistryValueKind.DWord);
         key.SetValue("MruIntervalSeconds", ClampInt(MruIntervalSeconds, 120, 30, 3600), RegistryValueKind.DWord);
         key.SetValue("MruMaxDirs", ClampInt(MruMaxDirs, 8, 1, 32), RegistryValueKind.DWord);
+        key.SetValue("MaxTransfersPerSite", ClampInt(MaxTransfersPerSite, 3, 1, 16), RegistryValueKind.DWord);
+        key.SetValue("MaxFilesPerBatch", ClampInt(MaxFilesPerBatch, 4, 1, 32), RegistryValueKind.DWord);
     }
 
     private static int ClampInt(object? value, int fallback, int min, int max)
