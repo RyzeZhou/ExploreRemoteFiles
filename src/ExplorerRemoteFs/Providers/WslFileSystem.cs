@@ -33,9 +33,37 @@ public sealed class WslFileSystem : IRemoteFileSystem
     private readonly ConnectionConfig _config;
     private bool _bootAttempted;
 
+    // ── erf-agent（C2a）接入 ────────────────────────────────────────────────
+    // 探活结果按 Provider 实例缓存：List 每翻一次目录就调一次，探活是
+    // 一次 TCP 往返，不缓存会让"每次翻目录"都多付一个 RTT。缓存期 30s
+    // 与 agent 侧惰性拉起的负冷却同量级；agent 中途被 kill 最迟 30s 后
+    // 自动改走 C1 两段式（不会崩、只是慢）。
+    private const int AgentProbeTtlSeconds = 30;
+    private WslAgentClient? _agent;
+    private bool _agentProbed;
+    private bool _agentAlive;
+    private DateTime _agentProbeAtUtc;
+
     public WslFileSystem(ConnectionConfig config) => _config = config;
 
     private string Distro => _config.Host.Trim();
+
+    /// <summary>agent 客户端（惰性构造）。未探活成功时返回 null —— 调用方据此降级。</summary>
+    private WslAgentClient? Agent
+    {
+        get
+        {
+            if (!_agentProbed || (DateTime.UtcNow - _agentProbeAtUtc).TotalSeconds > AgentProbeTtlSeconds)
+            {
+                _agent ??= new WslAgentClient(Distro);
+                try { _agentAlive = _agent.EnsureRunning(); }
+                catch { _agentAlive = false; }
+                _agentProbed = true;
+                _agentProbeAtUtc = DateTime.UtcNow;
+            }
+            return _agentAlive ? _agent : null;
+        }
+    }
 
     public string DisplayName => $"WSL {Distro}";
 
@@ -112,6 +140,21 @@ public sealed class WslFileSystem : IRemoteFileSystem
     {
         EnsureConnected();
         string path = string.IsNullOrEmpty(remotePath) ? "/" : remotePath;
+
+        // C2a：agent 在场时走 STAT（输出与 WSLSTAT 逐列同构，解析零新增），
+        // 省掉一次 wsl.exe 进程税（85-110ms）与 find+stat 的第二遍遍历。
+        // 不在场 → 下面原样的 wsl.exe 老路。
+        var agent = Agent;
+        if (agent is not null)
+        {
+            try { return agent.Stat(path, token); }
+            catch (Exception ex)
+            {
+                Utils.ShellLog.Write($"WSL agent STAT 失败，降级 wsl.exe：{path}：{ex.Message}");
+                _agentAlive = false;
+            }
+        }
+
         var (code, stdout, stderr) = RunWsl(new[]
         {
             "find", path, "-mindepth", "1", "-maxdepth", "1",
@@ -140,16 +183,60 @@ public sealed class WslFileSystem : IRemoteFileSystem
     public IReadOnlyList<RemoteEntry> List(string path)
     {
         EnsureConnected();
-        var result = new List<RemoteEntry>();
-        var dir = new DirectoryInfo(MapPath(path));
-        if (!dir.Exists) return result;   // 与 SFTP 一致：不存在 → 空列表
+        string p = string.IsNullOrEmpty(path) ? "/" : path;
+
+        // C2a：agent 在场时一过式拿全（内容字段 + POSIX 真值 + symlink 可见），
+        // 省掉「9P 列目录 + wsl.exe 批量 stat」两遍。探活失败/agent 不在场
+        // → 原样走下面的 C1 两段式老路，对外行为不变（降级而非报错）。
+        var agent = Agent;
+        if (agent is not null)
+        {
+            try
+            {
+                var entries = agent.List(p);
+                var result = new List<RemoteEntry>(entries.Count);
+                foreach (var e in entries)
+                {
+                    result.Add(new RemoteEntry
+                    {
+                        Name = e.Name,
+                        Path = e.Path,
+                        IsDirectory = e.IsDirectory,
+                        IsSymlink = e.IsSymlink,
+                        Mode = e.Mode,
+                        Owner = e.Owner,
+                        Group = e.Group,
+                        Uid = e.Uid,
+                        Gid = e.Gid,
+                        Size = e.IsDirectory ? 0 : e.Size,
+                        // agent 给的是 epoch 秒（UTC），与 9P 第一段同为绝对时刻，
+                        // 无需任何时区偏移 —— 服务端时区未探测时传 null。
+                        LastWriteTime = e.LastWriteTimeUtc,
+                        ServerUtcOffsetMinutes = null,
+                        SymlinkTarget = null,
+                    });
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                // agent 中途失效（被 kill / 令牌轮换）：这一趟降级，顺手把缓存标记
+                // 为不在场，免得每个条目都重试一次。
+                Utils.ShellLog.Write($"WSL agent LIST 失败，降级 C1：{p}：{ex.Message}");
+                _agentAlive = false;
+            }
+        }
+
+        var result2 = new List<RemoteEntry>();
+        var dir = new DirectoryInfo(MapPath(p));
+        if (!dir.Exists) return result2;   // 与 SFTP 一致：不存在 → 空列表
         foreach (var fse in dir.EnumerateFileSystemInfos())
         {
             bool isDir = fse is DirectoryInfo;
-            result.Add(new RemoteEntry
+            result2.Add(new RemoteEntry
             {
                 Name = fse.Name,
-                Path = RemoteJoin(path, fse.Name),
+                Path = RemoteJoin(p, fse.Name),
                 IsDirectory = isDir,
                 // 9P 看不见 symlink（LinkType/Target 实测全空）；第二段会修正图标与 mode
                 IsSymlink = false,
@@ -167,12 +254,57 @@ public sealed class WslFileSystem : IRemoteFileSystem
                 SymlinkTarget = null,
             });
         }
-        return result;
+        return result2;
     }
 
     public RemoteEntry? Stat(string path)
     {
         EnsureConnected();
+
+        // C2a：agent 在场时对单文件直接给真值（含 mode/owner/group/symlink），
+        // 免掉 9P stat + wsl.exe 两次往返。目录本身仍走 9P（agent STAT 只列子项，
+        // 不含被查对象自身）。
+        var agent = Agent;
+        if (agent is not null && !string.IsNullOrEmpty(path))
+        {
+            try
+            {
+                string parent = path.TrimEnd('/');
+                int slash = parent.LastIndexOf('/');
+                string dir = slash > 0 ? parent[..slash] : "/";
+                string name = slash >= 0 ? parent[(slash + 1)..] : parent;
+                if (name.Length > 0)
+                {
+                    var hit = agent.List(dir).FirstOrDefault(
+                        e => string.Equals(e.Name, name, StringComparison.Ordinal));
+                    if (hit is not null)
+                    {
+                        return new RemoteEntry
+                        {
+                            Name = hit.Name,
+                            Path = hit.Path,
+                            IsDirectory = hit.IsDirectory,
+                            IsSymlink = hit.IsSymlink,
+                            Mode = hit.Mode,
+                            Owner = hit.Owner,
+                            Group = hit.Group,
+                            Uid = hit.Uid,
+                            Gid = hit.Gid,
+                            Size = hit.IsDirectory ? 0 : hit.Size,
+                            LastWriteTime = hit.LastWriteTimeUtc,
+                            ServerUtcOffsetMinutes = null,
+                        };
+                    }
+                    return null;   // agent 说没有就是没有（父目录确实列过了）
+                }
+            }
+            catch (Exception ex)
+            {
+                Utils.ShellLog.Write($"WSL agent Stat 失败，降级 9P：{path}：{ex.Message}");
+                _agentAlive = false;
+            }
+        }
+
         string unc = MapPath(path);
         FileAttributes attr;
         try { attr = File.GetAttributes(unc); }
