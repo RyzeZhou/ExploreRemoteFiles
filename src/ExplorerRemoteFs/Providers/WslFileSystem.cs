@@ -60,6 +60,13 @@ public sealed class WslFileSystem : IRemoteFileSystem
                 catch { _agentAlive = false; }
                 _agentProbed = true;
                 _agentProbeAtUtc = DateTime.UtcNow;
+                // 探活结论**只在从"没探过"转为"已探过"时记一次**，否则每次翻目录
+                // 都刷一行（缓存期内 Agent 不会走到这里，但首次与缓存过期会）。
+                // 关键：降级也要留痕 —— 否则"没感觉到变化"无法定位是
+                // 「agent 不在」还是「agent 在但慢」。
+                Utils.ShellLog.Write(_agentAlive
+                    ? $"[WSLAGENT] probe OK port={WslAgentClient.DefaultPort} distro={Distro}"
+                    : $"[WSLAGENT] probe MISS -> 降级 C1 两段式（agent 未安装/未启动/令牌不符）distro={Distro}");
             }
             return _agentAlive ? _agent : null;
         }
@@ -147,7 +154,12 @@ public sealed class WslFileSystem : IRemoteFileSystem
         var agent = Agent;
         if (agent is not null)
         {
-            try { return agent.Stat(path, token); }
+            try
+            {
+                var st = agent.Stat(path, token);
+                Utils.ShellLog.Write($"[WSLAGENT] STAT n={st.Count} path={path}");
+                return st;
+            }
             catch (Exception ex)
             {
                 Utils.ShellLog.Write($"WSL agent STAT 失败，降级 wsl.exe：{path}：{ex.Message}");
@@ -216,6 +228,10 @@ public sealed class WslFileSystem : IRemoteFileSystem
                         SymlinkTarget = null,
                     });
                 }
+                // 成功路径也要留痕：否则"装了 agent 但没感觉到变化"无法区分
+                // 「走 agent 且很快」与「悄悄降级了 C1 两段式」。降级只有失败日志，
+                // 成功不记 = 静默降级不可观测。
+                Utils.ShellLog.Write($"[WSLAGENT] LIST n={result.Count} path={p}");
                 return result;
             }
             catch (Exception ex)
