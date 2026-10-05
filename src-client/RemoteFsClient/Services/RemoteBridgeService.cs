@@ -1022,27 +1022,36 @@ public sealed class RemoteBridgeService : IDisposable
                     cancellation.Token.ThrowIfCancellationRequested();
                     try { fs.CreateDirectory(dir); } catch { }
                 }
-                foreach (var file in files)
+                // 文件级并发（与下载侧同一套语义，见 fetchdir 的注释）：目录已建完，
+                // 下面只并发传文件。上传侧同样受设置「批量内并发文件数」控制。
+                var upOk = new FileCounter();
+                var upFail = new FileCounter();
+                BatchFileRunner.Run(files, TransferConcurrency.MaxFilesPerBatch, file =>
                 {
-                    cancellation.Token.ThrowIfCancellationRequested();
                     _transfers?.WaitWhilePaused(task, cancellation.Token);
                     try
                     {
                         fs.Upload(file.Local, file.Remote, null, false, cancellation.Token,
                             task is null ? null : () => _transfers?.WaitWhilePaused(task, cancellation.Token));
-                        uploaded++;
+                        upOk.Increment();
+                        return true;
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        failed++;
+                        upFail.Increment();
                         Log($"putdir item failed id='{job.Id}' remote='{file.Remote}' src='{file.Local}' exception='{SanitizeBridgeError(ex.ToString())}'");
+                        return false;
                     }
-                    job.Done = uploaded + failed;
+                }, _ =>
+                {
+                    int done = upOk.Value + upFail.Value;
+                    job.Done = done;
                     if (task is not null)
-                        _transfers?.UpdateManagedTask(task, uploaded + failed, total,
-                            Ui.IsEnglish ? $"{uploaded} / {total} files" : $"{uploaded} / {total} 个文件");
-                }
+                        _transfers?.UpdateManagedTask(task, done, total,
+                            Ui.IsEnglish ? $"{done} / {total} files" : $"{done} / {total} 个文件");
+                });
+                uploaded = upOk.Value; failed = upFail.Value;
             }, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (task is not null) _transfers?.CompleteManagedTask(task, failed == 0, failed == 0 ? null : $"{failed} file(s) failed");
@@ -1129,28 +1138,42 @@ public sealed class RemoteBridgeService : IDisposable
                 job.Done = 0; job.Total = total;
                 if (task is not null) _transfers?.UpdateManagedTask(task, 0, total,
                     Ui.IsEnglish ? $"0 / {total} files" : $"0 / {total} 个文件");
-                foreach (var file in files)
+                // 文件级并发：单流跑不满带宽（延迟/Nagle 限制），这是批量吞吐的主要
+                // 杠杆。并发度见设置「批量内并发文件数」（1 = 串行，历史行为）。
+                // 语义与原串行版逐条对齐：单文件失败不中断整批、暂停/取消在文件之间
+                // 仍生效、job.Done = 成功+失败。
+                // 计数用 FileCounter（原 downloaded/failed 是普通 int，Interlocked
+                // 不能作用于 ref 参数——闭包里也拿不到 ref 局部变量）。
+                var dlOk = new FileCounter();
+                var dlFail = new FileCounter();
+                BatchFileRunner.Run(files, TransferConcurrency.MaxFilesPerBatch, file =>
                 {
-                    cancellation.Token.ThrowIfCancellationRequested();
-                    _transfers?.WaitWhilePaused(task, cancellation.Token);   // pause between files too
+                    _transfers?.WaitWhilePaused(task, cancellation.Token);
                     try
                     {
                         var dir = System.IO.Path.GetDirectoryName(file.Local);
                         if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
                         fs.Download(file.Remote, file.Local,
                             (_, _) => _transfers?.WaitWhilePaused(task, cancellation.Token), false, cancellation.Token);
-                        downloaded++;
+                        dlOk.Increment();
+                        return true;
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        failed++;
+                        dlFail.Increment();
                         Log($"fetchdir item failed id='{job.Id}' remote='{file.Remote}' exception='{SanitizeBridgeError(ex.ToString())}'");
+                        return false;
                     }
-                    job.Done = downloaded + failed;
-                    if (task is not null) _transfers?.UpdateManagedTask(task, downloaded + failed, total,
-                        Ui.IsEnglish ? $"{downloaded} / {total} files" : $"{downloaded} / {total} 个文件");
-                }
+                }, _ =>
+                {
+                    int done = dlOk.Value + dlFail.Value;
+                    job.Done = done;
+                    if (task is not null)
+                        _transfers?.UpdateManagedTask(task, done, total,
+                            Ui.IsEnglish ? $"{done} / {total} files" : $"{done} / {total} 个文件");
+                });
+                downloaded = dlOk.Value; failed = dlFail.Value;
             }, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (task is not null) _transfers?.CompleteManagedTask(task, failed == 0, failed == 0 ? null : $"{failed} file(s) failed");
@@ -1661,3 +1684,13 @@ public sealed class RemoteBridgeService : IDisposable
 /// the per-user resident service.  SourceWindowHandle is the root HWND of the
 /// Explorer window in which the user entered the address.</summary>
 public readonly record struct ErfNavigationRequest(string Address, long SourceWindowHandle);
+
+/// <summary>文件级并发下的线程安全计数器。
+/// 为什么不用 Interlocked + ref 局部变量：闭包（lambda）里拿不到外层局部变量的 ref，
+/// 而文件级并发要求计数跨 worker 线程共享 —— 必须提成对象（见 BatchFileRunner 的说明）。</summary>
+internal sealed class FileCounter
+{
+    private int _n;
+    public int Value => Volatile.Read(ref _n);
+    public void Increment() => Interlocked.Increment(ref _n);
+}
