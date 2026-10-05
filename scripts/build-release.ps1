@@ -39,6 +39,22 @@ if (Get-ChildItem $pkg -Force) {
 Copy-Item $nativeDll $pkg
 Copy-Item "$root\scripts\release\install.ps1", "$root\scripts\release\uninstall.ps1", "$root\scripts\release\README.txt", "$root\scripts\release\explorer-translations.yaml", "$root\scripts\release\explorer-translations.example.yaml" $pkg
 
+# erf-agent（C2a）：把源码 + 安装/卸载脚本带进包里，供安装器的 wslagent 任务调用。
+# 放源码而不是预编译二进制：目标机是否有 musl 工具链不确定，而发行版内几乎必有
+# gcc（install-agent.ps1 缺省就在发行版内现编）。两个 ps1 必须保持 UTF-8 BOM
+# —— PS 5.1 无 BOM 会按 ANSI 读中文注释（已踩过，见 2c0a421）。
+$agentOut = Join-Path $pkg 'wsl-agent'
+New-Item -ItemType Directory -Force -Path $agentOut | Out-Null
+Copy-Item "$root\src-agent\erf-agent.c", "$root\src-agent\install-agent.ps1", "$root\src-agent\uninstall-agent.ps1", "$root\src-agent\README.md" $agentOut
+foreach ($f in 'install-agent.ps1', 'uninstall-agent.ps1') {
+    $p = Join-Path $agentOut $f
+    $bytes = [IO.File]::ReadAllBytes($p)
+    if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+        [IO.File]::WriteAllBytes($p, [byte[]](0xEF, 0xBB, 0xBF) + $bytes)
+        Write-Host "    fixed UTF-8 BOM: $f"
+    }
+}
+
 Write-Host '==> 3/4 Publish CLI (self-contained win-x64)'
 & dotnet publish (Join-Path $root 'src\ExplorerRemoteFs.Cli\ExplorerRemoteFs.Cli.csproj') -c Release -r win-x64 --self-contained true -o $cliOut
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $cliOut 'ExplorerRemoteFs.Cli.exe'))) {

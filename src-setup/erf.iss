@@ -108,6 +108,16 @@ Name: "addtopath"; Description: "把命令行工具 ExplorerRemoteFs.Cli.exe 加
 ; 默认不勾：这是唯一会让桌面闪一下的动作，必须由用户自己选。
 Name: "restartshell"; Description: "安装完成后重启资源管理器，让新版本扩展立即生效（桌面会闪一下，约 1 秒）"; \
     Flags: unchecked; Check: HasExistingDll
+; erf-agent（C2a）：往 WSL 发行版注入常驻元数据 agent（列表/POSIX 走一过式，省掉
+; 每次 wsl.exe 进程税与第二遍 find+stat）。
+; **默认不勾**，三个原因：
+;   ① 它要 `wsl -u root` 写 /opt/erf、并**修改 /etc/wsl.conf 的 [boot] command**——
+;      对系统有持久副作用，不该在用户没明确选择时发生；
+;   ② 需要目标发行版里能编译（gcc）；没装的会失败并如实报错，不静默跳过；
+;   ③ 不装不影响任何既有功能（自动降级 C1 两段式），属于纯加速。
+; 没配任何 wsl 站点时这个选项没有意义，直接不显示。
+Name: "wslagent"; Description: "向 WSL 发行版注入 erf-agent 元数据加速服务（需要 WSL，推荐；不勾也能正常使用）"; \
+    Flags: unchecked; Check: HasWslSite
 
 [Files]
 ; 先拷不会被占用的东西（几百 MB）：cli\、client\、说明文件。
@@ -122,6 +132,10 @@ Source: "{#PayloadDir}\ExplorerDataProviderFtp.dll"; DestDir: "{app}"; Flags: ig
 ; 翻译模板进用户配置目录，但**只在不存在时**写（升级不覆盖用户改过的翻译）
 Source: "{#PayloadDir}\explorer-translations.yaml"; DestDir: "{userappdata}\ExplorerRemoteFs"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "{#PayloadDir}\explorer-translations.example.yaml"; DestDir: "{userappdata}\ExplorerRemoteFs"; Flags: onlyifdoesntexist uninsneveruninstall
+; erf-agent（C2a）：常驻元数据 agent 的源码 + 安装/卸载脚本。装到 {app}\wsl-agent，
+; 但**不会自动注入发行版** —— 注入要 root、要改 /etc/wsl.conf，由下面的 wslagent
+; 任务显式触发（默认不勾）。放源码而非二进制：发行版内几乎必有 gcc，脚本会现编。
+Source: "{#PayloadDir}\wsl-agent\*"; DestDir: "{app}\wsl-agent"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
 ; ── 路径（C++ 侧 GetCliPath() 读它）────────────────────────────────────────
@@ -225,6 +239,11 @@ Name: "{userdesktop}\{#AppShortName}"; Filename: "{app}\client\RemoteFsClient.ex
 ; 装完就启动常驻服务（静默安装也一样启动——否则静默升级完托盘是空的，要等下次登录）
 Filename: "{app}\client\RemoteFsClient.exe"; Parameters: "--background"; Flags: nowait runhidden
 Filename: "{app}\README.txt"; Description: "查看说明文件"; Flags: shellexec postinstall skipifsilent unchecked
+; wslagent 任务：调安装脚本注入 agent。**不回显一个安装器窗口**（runhidden）——
+; 失败信息由脚本自己写日志，用户可在客户端里看到状态；安装器不该在结尾突然
+; 弹一个黑窗说"失败"。脚本对每个发行版幂等：已注入过就跳过（wsl.conf 含 erf-agent）。
+Filename: "{cmd}"; Parameters: "/c ""{app}\wsl-agent\install-agent.ps1"" -Distro ""{code:FindFirstWslDistro}"" >> ""{userappdata}\ExplorerRemoteFs\agent-install.log"" 2>&1"; \
+    Flags: runhidden; Tasks: wslagent
 
 [UninstallRun]
 ; 卸载前先结束占用文件的进程（卸载器自己也会在 [Code] 里再杀一次，双保险）。
@@ -236,6 +255,13 @@ Filename: "{cmd}"; Parameters: "/c taskkill /IM ExplorerRemoteFs.Cli.exe /F"; Fl
 ; 应用运行时可能落在安装目录里的东西（日志本体在 %LOCALAPPDATA%，不在这里）
 Type: filesandordirs; Name: "{app}\cli"
 Type: filesandordirs; Name: "{app}\client"
+Type: filesandordirs; Name: "{app}\wsl-agent"
+
+; 注意：**卸载 ERF 不会自动从 WSL 发行版里移除 agent**。
+; agent 是装进用户自己的发行版（/opt/erf + /etc/wsl.conf）的，卸载器无权替用户
+; 改发行版。要清干净用 {app}\wsl-agent\uninstall-agent.ps1 -Distro <发行版名>
+; （wsl.conf 反向摘除 → 删 /opt/erf → 删 Windows 侧令牌），或见同目录 README.md。
+; 残留的 agent 无害：ERF 没了就没人连它，但会在发行版里常驻占一点内存。
 
 [Messages]
 ; "准备安装"页上的提醒（安装前必读）。%n 是换行。
@@ -446,7 +472,73 @@ begin
   Result := FileExists(ExpandConstant('{app}\ExplorerDataProviderFtp.dll'));
 end;
 
-{ ── erf:// 归属检查：别人占用了就中止，绝不覆盖 ── }
+{ 只有真的配了 wsl 站点，注入 agent 才有意义（没站点就没东西可加速）。
+  读 %APPDATA%\ExplorerRemoteFs\connections.json 找 "type": "wsl"。
+  读不到 / 解析不了就当没有 —— 任务选项只是便利项，判断失败不该挡住安装。
+
+  ⚠ Inno 的 Pascal Script 有三处与桌面 Delphi 不同（都是本机实测踩出来的，
+    报错**只给列号不给原因**，只能靠最小片段二分定位）：
+    ① LoadStringFromFile **只有 AnsiString 重载**，写 String 编译失败；
+    ② 没有 PosEx（带起始偏移的 Pos）；
+    ③ 不支持 out/var 传出参。
+    所以下面用全局 Cfg + 自建 PosFrom。 }
+var
+  Cfg: AnsiString;
+
+function LoadCfg(): Boolean;
+begin
+  Result := LoadStringFromFile(
+    ExpandConstant('{userappdata}\ExplorerRemoteFs\connections.json'), Cfg);
+end;
+
+{ PosEx 的替代：从 Start 起向后找 Needle，返回绝对索引（0=没找到）。 }
+function PosFrom(const Needle, Hay: AnsiString; Start: Integer): Integer;
+var
+  Tail: AnsiString;
+  P: Integer;
+begin
+  Result := 0;
+  if Start > Length(Hay) then Exit;
+  Tail := Copy(Hay, Start, Length(Hay) - Start + 1);
+  P := Pos(Needle, Tail);
+  if P > 0 then Result := Start + P - 1;
+end;
+
+function HasWslSite(): Boolean;
+begin
+  Result := False;
+  if not LoadCfg() then Exit;
+  { 宽松匹配：只找 "wsl" 这个 type 值出现，不做完整 JSON 解析 ——
+    安装器里为一个勾选项引入 JSON 解析器不值得；宁可多显示一次这个选项。 }
+  Result := Pos('"wsl"', Lowercase(Cfg)) > 0;
+end;
+
+{ ── 注入 agent 时要用的发行版名 ──
+  从 connections.json 里已配好的 wsl 站点取 Host 字段（那才是用户真正在用的发行版）。
+  文本级近似而非完整 JSON 解析：为一个安装器勾选项引入解析器不值得，宁可取错一个
+  （用户仍可用设置页手工填）。取不到返回空串 —— 此时 HasWslSite 也会是 false，
+  两道检查互相兜底，任务不会出现。 }
+function FindFirstWslDistro(Param: String): String;
+var
+  S: AnsiString;
+  P, Q, I: Integer;
+begin
+  Result := '';
+  if not LoadCfg() then Exit;      { 读不到 → 空串；HasWslSite 也会是 false，任务不出现 }
+  S := Lowercase(Cfg);
+  P := Pos('"wsl"', S);            { 第一个 wsl 站点 }
+  if P = 0 then Exit;
+  Q := PosFrom('"host"', S, P);    { 同一对象里的 host }
+  if Q = 0 then Exit;
+  Q := Q + 6;                                        { 跳过 "host" 这 6 个字符 }
+  while (Q <= Length(S)) and (S[Q] <> '"') do Inc(Q); { 移到值的开引号 }
+  Inc(Q);
+  I := Q;
+  while (Q <= Length(S)) and (S[Q] <> '"') do Inc(Q); { 扫到值的闭引号 }
+  if Q > I then Result := Copy(S, I, Q - I);
+end;
+
+
 function InitializeSetup(): Boolean;
 var
   Owner: String;
