@@ -16,6 +16,7 @@
             <ListBoxItem x:Name="NavCaches" Padding="10,7"/>
             <ListBoxItem x:Name="NavDownload" Padding="10,7"/>
             <ListBoxItem x:Name="NavAssoc" Padding="10,7"/>
+            <ListBoxItem x:Name="NavWsl" Padding="10,7"/>
         </ListBox>
 
         <!-- 右：具体设置 -->
@@ -129,6 +130,21 @@
                 <TextBlock x:Name="AssocHintText" TextWrapping="Wrap" Foreground="#666"/>
                 <TextBlock x:Name="AssocStatusText" TextWrapping="Wrap" Margin="0,14,0,0"/>
                 <Button x:Name="AssocReassocButton" Click="OnReassociate" Padding="14,5"
+                        HorizontalAlignment="Left" Margin="0,14,0,0"/>
+            </StackPanel>
+
+            <!-- WSL 优化：只放"这条通道特有的选择"。POSIX 列、时间口径那些是软件本身
+                 的能力，不该在这页重复出现；这里也不放还没实现的能力，避免假开关。 -->
+            <StackPanel x:Name="SectionWsl" Visibility="Collapsed">
+                <TextBlock x:Name="WslHintText" TextWrapping="Wrap" Foreground="#666"/>
+                <CheckBox x:Name="WslOpenInPlaceCheck" Margin="0,16,0,0"/>
+                <TextBlock x:Name="WslOpenInPlaceHint" TextWrapping="Wrap" Foreground="#666" Margin="20,4,0,0"/>
+                <CheckBox x:Name="WslCopyUncCheck" Margin="0,14,0,0"/>
+                <TextBlock x:Name="WslCopyUncHint" TextWrapping="Wrap" Foreground="#666" Margin="20,4,0,0"/>
+                <Separator Margin="0,18"/>
+                <TextBlock x:Name="WslStatusLabel" FontWeight="Bold"/>
+                <TextBlock x:Name="WslStatusText" TextWrapping="Wrap" Foreground="#444" Margin="0,8,0,0"/>
+                <Button x:Name="WslProbeButton" Click="OnWslProbe" Padding="14,5"
                         HorizontalAlignment="Left" Margin="0,14,0,0"/>
             </StackPanel>
 

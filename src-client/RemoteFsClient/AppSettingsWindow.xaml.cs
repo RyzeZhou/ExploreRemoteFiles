@@ -40,8 +40,84 @@ public partial class AppSettingsWindow : Window
         TerminalBox.SelectedValue = AppSettings.NormalizeTerminal(Settings.Terminal);
         TimeDisplayBox.SelectedValue = AppSettings.NormalizeTimeDisplayMode(Settings.TimeDisplayMode);
         ApplyLanguage();
+        LoadWslFlags();
         RefreshAssocStatus();
         NavList.SelectedIndex = 0;   // 触发 OnNavChanged
+    }
+
+    // ── WSL 优化 ────────────────────────────────────────────────────────────
+    // 这两项**直接读写** HKCU\Software\ExplorerRemoteFs 的 DWORD：扩展侧（C++ 的
+    // ErfWslSetting）读的就是这两个键名，中间不再过一层 AppSettings —— 过一层就多一处
+    // 可能拼错且没人发现的翻译。缺省都是"开"，所以设置界面没做之前功能也已经生效，
+    // 这一页的作用是"让你能关"。
+    private const string WslRegKey = @"Software\ExplorerRemoteFs";
+
+    private static bool ReadWslFlag(string name, bool dflt)
+    {
+        using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(WslRegKey);
+        var v = k?.GetValue(name);
+        return v is null ? dflt : Convert.ToInt32(v) != 0;
+    }
+
+    private static void WriteWslFlag(string name, bool on)
+    {
+        using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(WslRegKey);
+        k?.SetValue(name, on ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+    }
+
+    private void LoadWslFlags()
+    {
+        WslOpenInPlaceCheck.IsChecked = ReadWslFlag("WslOpenInPlace", true);
+        WslCopyUncCheck.IsChecked = ReadWslFlag("WslCopyUncMenu", true);
+    }
+
+    private void SaveWslFlags()
+    {
+        WriteWslFlag("WslOpenInPlace", WslOpenInPlaceCheck.IsChecked == true);
+        WriteWslFlag("WslCopyUncMenu", WslCopyUncCheck.IsChecked == true);
+    }
+
+    private async void OnWslProbe(object sender, RoutedEventArgs e)
+    {
+        WslProbeButton.IsEnabled = false;
+        WslStatusText.Text = Ui.IsEnglish ? "Probing…" : "正在探测…";
+        try { WslStatusText.Text = await System.Threading.Tasks.Task.Run(CollectWslStatus); }
+        catch (Exception ex) { WslStatusText.Text = ex.Message; }
+        finally { WslProbeButton.IsEnabled = true; }
+    }
+
+    private static string CollectWslStatus()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("wsl.exe", "-l -v")
+            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p is null) return "wsl.exe: 启动失败";
+            var ms = new System.IO.MemoryStream();
+            p.StandardOutput.BaseStream.CopyTo(ms);
+            p.WaitForExit(8000);
+            var bytes = ms.ToArray();
+            // wsl.exe 两代编码不一致：**管理类命令是 UTF-16LE、执行类是 UTF-8**。
+            // 按字节判断有没有高位空字节来选编码，别设 Console 编码一刀切（会弄坏另一种）。
+            bool utf16 = bytes.Length > 2 && bytes[1] == 0 && bytes[3] == 0;
+            string text = (utf16 ? System.Text.Encoding.Unicode : System.Text.Encoding.UTF8)
+                .GetString(bytes).Replace("\0", "").Trim();
+            if (text.Length == 0)
+                return Ui.IsEnglish
+                    ? "wsl.exe listed nothing — this machine has no WSL distro. The switches above only take effect where a WSL distro exists."
+                    : "wsl.exe 没列出任何发行版 —— 这台机器没有 WSL 发行版，上面的开关只在装有 WSL 的机器上起作用。";
+            if (text.Contains("用法") || text.Contains("Usage", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("Copyright", StringComparison.OrdinalIgnoreCase))
+                return Ui.IsEnglish
+                    ? "WSL platform is not installed (wsl.exe answered with its usage text). The switches above only take effect on a machine that has WSL."
+                    : "WSL 平台未安装（wsl.exe 回的是用法说明）。上面的开关只在装有 WSL 的机器上起作用。";
+            return text;
+        }
+        catch (Exception ex)
+        {
+            return (Ui.IsEnglish ? "wsl.exe unavailable: " : "wsl.exe 不可用：") + ex.Message;
+        }
     }
 
     private void ApplyLanguage()
@@ -51,6 +127,21 @@ public partial class AppSettingsWindow : Window
         NavCaches.Content = Ui.IsEnglish ? "Caches & editor" : "缓存与编辑器";
         NavDownload.Content = Ui.IsEnglish ? "Downloads" : "下载";
         NavAssoc.Content = Ui.IsEnglish ? "File association" : "文件关联";
+        NavWsl.Content = Ui.IsEnglish ? "WSL tuning" : "WSL 优化";
+        WslHintText.Text = Ui.IsEnglish
+            ? "These two apply only to sites of type wsl — the files there are already reachable locally through the 9P channel, so a few things can be done the way the system's own WSL folder does them."
+            : "下面两项只对 wsl 类型的站点生效 —— 那儿的文件本来就能通过 9P 通道在本机直接访问，所以有几件事可以做得像系统自带的那个 WSL 目录一样。";
+        WslOpenInPlaceCheck.Content = Ui.IsEnglish ? "Open / edit files in place (9P)" : "直接打开/编辑文件（走 9P 通道）";
+        WslOpenInPlaceHint.Text = Ui.IsEnglish
+            ? "Double-click hands the app the real file at \\\\wsl.localhost\\<distro>\\… instead of a downloaded copy, so edits are visible on the Linux side immediately. Falls back to the download-and-open path when the distro isn't running."
+            : "双击时把 \\\\wsl.localhost\\<发行版>\\… 上的本体交给应用，而不是下载一份副本 —— 改动 Linux 侧立刻可见，不会出现\"我改的是哪一份\"。发行版没在跑时自动回落到原来的\"下载再打开\"。";
+        WslCopyUncCheck.Content = Ui.IsEnglish ? "Add \"Copy UNC path\" to the right-click menu" : "右键增加「复制 UNC 路径」";
+        WslCopyUncHint.Text = Ui.IsEnglish
+            ? "Next to \"Copy remote path\" (the /home/… form) and \"Copy erf: address\"."
+            : "与已有的「复制远程路径」（/home/… 形式）、「复制 erf: 地址」并列。";
+        WslStatusLabel.Text = Ui.IsEnglish ? "This machine" : "本机情况";
+        WslProbeButton.Content = Ui.IsEnglish ? "Detect WSL distros" : "探测本机发行版";
+        WslStatusText.Text = Ui.IsEnglish ? "Press the button to detect." : "点下面的按钮探测。";
 
         ExplorerLanguageLabel.Text = Ui.T("ExplorerLanguage"); ServiceLanguageLabel.Text = Ui.T("ServiceLanguage");
         DefaultViewLabel.Text = Ui.IsEnglish ? "Default view" : "默认视图";
@@ -144,6 +235,7 @@ public partial class AppSettingsWindow : Window
         SectionCaches.Visibility = NavList.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
         SectionDownload.Visibility = NavList.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
         SectionAssoc.Visibility = NavList.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+        SectionWsl.Visibility = NavList.SelectedIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnBrowse(object sender, RoutedEventArgs e)
@@ -251,6 +343,7 @@ public partial class AppSettingsWindow : Window
         Settings.EditorPath = EditorPathBox.Text.Trim();
         Settings.DownloadDir = DownloadDirBox.Text.Trim();
         Settings.UseTransferTicket = TicketModeCheck.IsChecked == true;
+        SaveWslFlags();   // WSL 那两项走注册表原键名，见文件上方注释
         Settings.DirCacheTtlMinutes = ParseInt(DirCacheTtlBox.Text, Settings.DirCacheTtlMinutes);
         Settings.DirCacheDiskMaxAgeHours = ParseInt(DirCacheDiskBox.Text, Settings.DirCacheDiskMaxAgeHours);
         Settings.DirCacheRevalidateSeconds = ParseInt(DirCacheRevalidateBox.Text, Settings.DirCacheRevalidateSeconds);
