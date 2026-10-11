@@ -225,7 +225,8 @@ static int RunFtpOperation(PCWSTR site, PCWSTR verb, PCWSTR path1, PCWSTR path2)
     ProbeLog(L"[FTP] op=%s path1='%s' path2='%s' wait=%lu exit=%u", verb, path1, path2 ? path2 : L"", wait, code);
     return code == 0 ? 0 : -1;
 }
-static BOOL GetItemMeta(PCWSTR site, PCWSTR path, PCWSTR name, ITEMDATA *out)
+static BOOL GetItemMeta(PCWSTR site, PCWSTR path, PCWSTR name, ITEMDATA *out,
+                        PIDLIST_ABSOLUTE notifyPidl = NULL)
 {
     if (!out) return FALSE;
     ZeroMemory(out, sizeof(*out));
@@ -245,7 +246,11 @@ static BOOL GetItemMeta(PCWSTR site, PCWSTR path, PCWSTR name, ITEMDATA *out)
         // now; the UPDATEDIR notify re-reads it once the listing lands.
         ProbeLog(L"[MISS] GetItemMeta deferred(cold) site='%s' path='%s' name='%s'",
                  site ? site : L"", full, name);
-        if (site && site[0]) FtpPrefetchQuiet(site, full);
+        // **必须把所在目录的 PIDL 传下去**：只补缓存不发 UPDATEDIR，视图就永远停在
+        // "只有名称列"上（缓存其实已经好了，F5 才显示 —— 用户 2026-10-11 报的偶发现象，
+        // 上面那句注释描述的正是本该发生、但当时没发生的动作）。
+        // 队列有上限（同 key 最多 8 条，见 FtpPrefetchNotifyAdd），逐项未命中不会攒成通知风暴。
+        if (site && site[0]) FtpPrefetchQuiet(site, full, notifyPidl);
         return FALSE;
     }
     out->dwMode = found.dwMode; out->dwMtime = found.dwMtime; out->dwSize = found.dwSize;
@@ -2485,7 +2490,7 @@ HRESULT CFolderViewImplFolder::_GetColumnDisplayName(PCUITEMID_CHILD pidl,
     hr = _GetName(pidl, name, ARRAYSIZE(name));
     if (FAILED(hr)) return hr;
     ITEMDATA meta = {};
-    GetItemMeta(m_szSiteName, m_szRemotePath, name, &meta);
+    GetItemMeta(m_szSiteName, m_szRemotePath, name, &meta, m_pidl);
 
     WCHAR szVal[256] = {};
     if (IsEqualPropertyKey(*pkey, PKEY_ItemNameDisplay))

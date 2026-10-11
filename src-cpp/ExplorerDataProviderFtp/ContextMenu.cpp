@@ -210,7 +210,9 @@ static void RefreshLocalFast(PCWSTR site, PCWSTR folder, PIDLIST_ABSOLUTE pidl)
 {
     ProbeLog(L"[MUT] optimistic refresh site='%s' path='%s'", site ? site : L"", folder ? folder : L"/");
     FtpNotifyUpdateDir(pidl);
-    FtpPrefetchQuiet(site, folder);
+    // 预取也要挂上这个 PIDL：否则后台把缓存补好了却没人再通知视图，
+    // 列就停在"只有名称"上（与 GetItemMeta 那条同一个缺陷）。
+    FtpPrefetchQuiet(site, folder, pidl);
 }
 
 // ---------------------------------------------------------------------------
@@ -2000,7 +2002,17 @@ static DWORD WINAPI BgCopyThreadProc(LPVOID p)
     catch (...) { ok = FALSE; }
 
     if (!ok) ErfMessageBoxW(NULL, ExplorerText(L"error.copy_failed", L"部分项目复制失败。跨站点和本地复制目前仅支持文件。", L"Some items could not be copied. Cross-site and local copies currently support files only."), ExplorerText(L"dialog.remote", L"远程操作", L"Remote"), MB_OK | MB_ICONERROR);
-    else AfterRemoteMutation(c->site, c->folder, c->notify);
+    else
+    {
+        AfterRemoteMutation(c->site, c->folder, c->notify);
+        // **复制改变的是目标目录，源目录一个字节都没动** —— 原来只刷源目录，于是服务端其实
+        // 已经复制成功、用户站到目标目录里却看不见（2026-10-11 用户报"站点内远程复制失败"，
+        // 按 F5 才出现）。目标目录没有现成的绝对 PIDL（c->notify 是源目录的），传 NULL：
+        // 后台把真实列表取回缓存、不做 UPDATEDIR —— 宁可少一次即时刷新，也不要塞一条
+        // size=0 的假行进去。
+        if (c->target == COPY_SAME_SITE || c->target == COPY_OTHER_SITE)
+            FtpRefreshDirBackground(c->targetSite, c->targetPath, NULL);
+    }
 
     if (c->notify) ILFree(c->notify);
     delete c;
