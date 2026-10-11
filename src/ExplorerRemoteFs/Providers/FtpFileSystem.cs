@@ -74,15 +74,24 @@ public sealed class FtpFileSystem : IRemoteFileSystem
 
         EnsureServerOffset(items);
 
+        // 链接指向目录时 LIST 给的是**链接自身**（lstat 语义）→ 会被显示成"没有扩展名的文件"：
+        // 没有 SFGAO_FOLDER、类型走文件分支、图标按扩展名。
+        // 逐个 stat 试过，代价与效果都不成立：/usr/bin 的 524 个链接让一次列目录从 0.4s 涨到
+        // 9.1s，而且 FluentFTP 的 GetObjectInfo 对目标路径也不返回 Directory（2026-10-11 实测）。
+        // MLSD 一次就把所有条目的真实类型带回来（type=OS.unix=slink2dir → SubType=SubDirectory），
+        // 所以只在"这个目录里确实有链接"时补**一次** MLSD —— 1 次往返，不是 N 次。
+        Dictionary<string, bool>? linkDir = null;
+        foreach (var probe in items)
+            if (probe.Type == FtpObjectType.Link) { linkDir = MlsdLinkDirFlags(path); break; }
+
         foreach (var item in items)
         {
             if (item.Name is "." or "..") continue;
             var isDir = item.Type == FtpObjectType.Directory;
             bool isLink = item.Type == FtpObjectType.Link;
-            // FTP 上"链接到目录"暂时仍会被当成文件 —— 且**不要**用"每个链接补一次 stat"去修：
-            // 实测 /usr/bin 的 524 个链接让一次列目录从约 2s 涨到 9.1s（UI 路径不可接受），
-            // 而且 FluentFTP 53 的 GetObjectInfo 对目标路径也不返回 Directory（2026-10-11 实测）。
-            // 要修得走 MLSD 的 type=OS.unix=slink2dir，或整目录一次批量解析。SFTP/WSL 侧已修好。
+            // FTP 的链接目录性：只在 MLSD 认得这个名字时改判，认不得就维持 LIST 的结论。
+            if (isLink && linkDir is not null && linkDir.TryGetValue(item.Name, out var targetIsDir))
+                isDir = targetIsDir;
             result.Add(new RemoteEntry
             {
                 Name = item.Name,
@@ -172,6 +181,34 @@ public sealed class FtpFileSystem : IRemoteFileSystem
             catch { /* 单个样本失败就试下一个 */ }
         }
         return null;
+    }
+
+    /// <summary>用 MLSD 一次拿全"每个链接的目标是不是目录"（<c>type=OS.unix=slink2dir</c>
+    /// 在 FluentFTP 里就是 <c>SubType=SubDirectory</c>）。
+    /// 服务器不支持 MLSD、或一个链接都没报回来时返回 null，调用方维持 LIST 的原结论 ——
+    /// 宁可少判一个目录，也不要为了判类型把整页拖慢甚至搞挂。</summary>
+    private Dictionary<string, bool>? MlsdLinkDirFlags(string path)
+    {
+        try
+        {
+            // 不带 ForceList = 让 FluentFTP 走 MLSD；AllFiles 是为了 dot 开头的条目
+            // 也能对上名字，否则隐藏链接在 MAP 里缺席、又退回"当文件"。
+            var items = _client!.GetListing(path, FtpListOption.AllFiles);
+            var map = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var i in items)
+                if (i.Type == FtpObjectType.Link)
+                    map[i.Name] = i.SubType == FtpObjectSubType.SubDirectory;
+            if (map.Count == 0) return null;
+            int dirs = 0;
+            foreach (var v in map.Values) if (v) dirs++;
+            Utils.ShellLog.Write($"FTP MLSD 链接类型 {path}: 链接={map.Count} 指向目录={dirs}");
+            return map;
+        }
+        catch (Exception ex)
+        {
+            Utils.ShellLog.Write($"FTP MLSD 不可用，链接目录性维持 LIST 结论 {path}: {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>Owner/Group/Others 三组 FtpPermission → "drwxr-xr-x"（Unix 服务器解析才有值，否则返回 null）。

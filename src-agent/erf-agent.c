@@ -309,12 +309,28 @@ static int emit_entry(int fd, emit_mode_t mode, const char *dirpath,
      * ITEM \t mode \t mtime \t size \t owner \t group \t isdir \t issymlink
      *      \t dirpath \t name \t uid \t gid \t offset(-1 未探测)          */
     long long mtime = (long long)st->st_mtim.tv_sec;
+    int isdir = S_ISDIR(st->st_mode) ? 1 : 0;
+    if (S_ISLNK(st->st_mode))
+    {
+        /* 链接的目录性要**跟随目标**：上面那份 st 是 AT_SYMLINK_NOFOLLOW 拿的，
+           不跟随的话"链接指向目录"在列里就是个没有扩展名的普通文件 —— 没有
+           SFGAO_FOLDER、类型走文件分支、图标按扩展名查（Explorer 与 WinSCP 都是
+           "链接到目录就当目录、能双击进去"）。
+           只改 isdir：mode 仍是链接自己的 lrwx…，issymlink 仍是 1。
+           删除侧不受影响 —— 递归删除计划按"issymlink 即叶子"处理，不会下钻进目标。
+           断链时 stat 失败 → isdir 保持 0，当文件看，与 Windows 显示坏链接一致。 */
+        char lfull[PATH_BUF_LEN * 2];
+        snprintf(lfull, sizeof(lfull), "%s%s%s", dirpath,
+                 strcmp(dirpath, "/") == 0 ? "" : "/", name);
+        struct stat ts;
+        if (stat(lfull, &ts) == 0) isdir = S_ISDIR(ts.st_mode) ? 1 : 0;
+    }
     char line[PATH_BUF_LEN * 2 + 512];
     snprintf(line, sizeof(line),
              "ITEM\t%s\t%lld\t%lld\t%s\t%s\t%d\t%d\t%s\t%s\t%ld\t%ld\t-1",
              modebuf, mtime, (long long)st->st_size,
              owner, group,
-             S_ISDIR(st->st_mode) ? 1 : 0,
+             isdir,
              S_ISLNK(st->st_mode) ? 1 : 0,
              dirpath, name,
              (long)st->st_uid, (long)st->st_gid);
