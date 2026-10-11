@@ -78,13 +78,18 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         {
             if (item.Name is "." or "..") continue;
             var isDir = item.Type == FtpObjectType.Directory;
+            bool isLink = item.Type == FtpObjectType.Link;
+            // FTP 上"链接到目录"暂时仍会被当成文件 —— 且**不要**用"每个链接补一次 stat"去修：
+            // 实测 /usr/bin 的 524 个链接让一次列目录从约 2s 涨到 9.1s（UI 路径不可接受），
+            // 而且 FluentFTP 53 的 GetObjectInfo 对目标路径也不返回 Directory（2026-10-11 实测）。
+            // 要修得走 MLSD 的 type=OS.unix=slink2dir，或整目录一次批量解析。SFTP/WSL 侧已修好。
             result.Add(new RemoteEntry
             {
                 Name = item.Name,
                 Path = item.FullName,
                 IsDirectory = isDir,
-                IsSymlink = item.Type == FtpObjectType.Link,
-                Mode = FormatMode(item.OwnerPermissions, item.GroupPermissions, item.OthersPermissions, isDir),
+                IsSymlink = isLink,
+                Mode = FormatMode(item.OwnerPermissions, item.GroupPermissions, item.OthersPermissions, isDir, isLink),
                 Owner = string.IsNullOrEmpty(item.RawOwner) ? null : item.RawOwner,
                 Group = string.IsNullOrEmpty(item.RawGroup) ? null : item.RawGroup,
                 Size = item.Size,
@@ -169,12 +174,15 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         return null;
     }
 
-    /// <summary>Owner/Group/Others 三组 FtpPermission → "drwxr-xr-x"（Unix 服务器解析才有值，否则返回 null）。</summary>
-    private static string? FormatMode(FtpPermission owner, FtpPermission group, FtpPermission others, bool isDir)
+    /// <summary>Owner/Group/Others 三组 FtpPermission → "drwxr-xr-x"（Unix 服务器解析才有值，否则返回 null）。
+    /// 首字符是**类型位**：链接必须是 `l` —— 原来只有 d/-，链接的 mode 会被写成 "-rwxrwxrwx"，
+    /// 于是"权限列看着是个普通文件"，与 IsSymlink 自相矛盾。</summary>
+    private static string? FormatMode(FtpPermission owner, FtpPermission group, FtpPermission others,
+                                      bool isDir, bool isLink = false)
     {
         if (owner == FtpPermission.None && group == FtpPermission.None && others == FtpPermission.None) return null;
         var sb = new System.Text.StringBuilder(10);
-        sb.Append(isDir ? 'd' : '-');
+        sb.Append(isLink ? 'l' : isDir ? 'd' : '-');
         sb.Append(owner.HasFlag(FtpPermission.Read) ? 'r' : '-');
         sb.Append(owner.HasFlag(FtpPermission.Write) ? 'w' : '-');
         sb.Append(owner.HasFlag(FtpPermission.Execute) ? 'x' : '-');

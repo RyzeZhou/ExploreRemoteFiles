@@ -68,6 +68,17 @@ public sealed class SftpFileSystem : IRemoteFileSystem
             if (f.Name is "." or "..") continue;
 
             var isDir = f.IsDirectory;
+            bool isLink = f.IsSymbolicLink;
+            if (isLink)
+            {
+                // **链接的 isdir 来自链接自身的 lstat，永远是 false** —— 于是"链接到目录"
+                // 在列里变成一个没有扩展名的普通文件：没有 SFGAO_FOLDER、类型走文件分支、
+                // 图标按扩展名查（用户 2026-10-11 报的现象）。Explorer 与 WinSCP 的语义都是
+                // **跟随目标**，所以这里对链接补一次 stat（SSH_FXP_STAT 跟随符号链接）。
+                // 只有链接多这一趟往返，普通条目一次 LIST 就够。
+                try { isDir = _client.GetAttributes(f.FullName).IsDirectory; }
+                catch { /* 断链：保持"文件"，与 Windows 显示坏链接的口径一致 */ }
+            }
             result.Add(new RemoteEntry
             {
                 Name = f.Name,
@@ -85,12 +96,17 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                 Size = f.Length,
                 LastWriteTime = ToUtc(f.LastWriteTime),
                 ServerUtcOffsetMinutes = ServerOffsetMinutes,
-                SymlinkTarget = f.IsSymbolicLink ? f.FullName : null
+                SymlinkTarget = null
             });
         }
 
         return result;
     }
+
+    // 链接目标（readlink）：SSH.NET 2026.0.0.1 既没有 SftpClient.GetLink、SftpFile 也不暴露
+    // LinkPath —— 想要目标文本得下沉到 ISftpSession。目前全链没有任何地方读 SymlinkTarget
+    //（属性页将来显示链接目标时再补），所以两处都填 null。
+    // 注意别再往里填 f.FullName —— 那是链接**自己**的路径，不是目标（原来就是这么错的）。
 
     /// <summary>
     /// SSH.NET 的 <c>SftpFileAttributes.LastWriteTime</c> 实测是**本地时间的字面值**
@@ -228,12 +244,14 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     {
         EnsureConnected();
         if (_client is null) return;
-        var item = _client.GetAttributes(path);
-        if (item is null) return;
-        if (item.IsDirectory)
-            _client.DeleteDirectory(path);
-        else
-            _client.DeleteFile(path);
+        // **unlink 优先，失败才 rmdir** —— 这才是 Linux 的删除语义（不跟随符号链接）。
+        // 原来先 GetAttributes 判目录/文件，而那个调用是**跟随**语义（2026-10-11 实测：
+        // 链接指向目录时它返回 IsDirectory=true），于是删一个软链接会被送去
+        // SSH_FXP_RMDIR —— 轻则报 ENOTDIR 删不掉，重则语义完全跑偏。
+        // unlink 对"符号链接本身"永远是正确答案：删的是链接，不是目标。
+        // 真目录走 unlink 必然失败，落回 rmdir；空/非空由 rmdir 自己报错，不吞。
+        try { _client.DeleteFile(path); }
+        catch { _client.DeleteDirectory(path); }
         Utils.ShellLog.Write($"SFTP deleted: {path}");
     }
 
@@ -387,6 +405,11 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         EnsureServerOffset();
         bool isDir = a.IsDirectory;
         bool isLink = a.IsSymbolicLink;
+        // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
+        if (isLink)
+        {
+            try { isDir = _client.GetAttributes(path).IsDirectory; } catch { }
+        }
         string trimmed = path.TrimEnd('/');
         int slash = trimmed.LastIndexOf('/');
 
@@ -406,7 +429,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
             // 这里若直接用会让同一条链路出现两种结果。
             LastWriteTime = ToUtc(a.LastWriteTime),
             ServerUtcOffsetMinutes = ServerOffsetMinutes,
-            SymlinkTarget = isLink ? path : null
+            SymlinkTarget = null
         };
     }
 
@@ -643,11 +666,49 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     {
         EnsureConnected();
         if (_client is null) return;
+        // 先问服务器自己能不能 cp —— 同站点复制的字节根本不该过两趟网络。
+        if (ServerSideCopy(from, to)) return;
         using var ms = new MemoryStream();
         _client.DownloadFile(from, ms);
         ms.Position = 0;
         _client.UploadFile(ms, to);
         Utils.ShellLog.Write($"SFTP dup: {from} -> {to}");
+    }
+
+    /// <summary>POSIX shell 的单引号转义：整段包进 '…'，里面每个 ' 换成 '\''。
+    /// SSH.NET 只有 <c>RunCommand(string)</c> 这一个重载（没有"传参数数组帮你转义"的那种），
+    /// 命令串是我们自己拼的 —— 远程文件名里带空格、<c>;</c>、<c>$( )</c> 都是现实存在的，
+    /// 少一次转义就是一次命令注入。</summary>
+    internal static string ShQuote(string s) => "'" + s.Replace("'", "'\\''") + "'";
+
+    /// <summary>让服务器自己 cp（一次 exec，零字节过网）。返回 false 表示做不到，
+    /// 调用方退回"下载+上传"中转 —— 很多服务器是 forced-sftp / chroot，压根不给 exec，
+    /// 那是**预期内的降级**，不是错误，所以只记一行日志、不抛。</summary>
+    private bool ServerSideCopy(string from, string to)
+    {
+        try
+        {
+            using var ssh = string.IsNullOrEmpty(_config.PrivateKeyPath)
+                ? new SshClient(_config.Host, _config.EffectivePort, _config.Username, _config.Password ?? "")
+                : new SshClient(_config.Host, _config.EffectivePort, _config.Username,
+                                new PrivateKeyFile(_config.PrivateKeyPath!));
+            ssh.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
+            ssh.Connect();
+            using var cmd = ssh.RunCommand("cp -f -- " + ShQuote(from) + " " + ShQuote(to));
+            cmd.Execute();
+            if (cmd.ExitStatus != 0)
+            {
+                Utils.ShellLog.Write($"SFTP server-side cp exit={cmd.ExitStatus} '{cmd.Error.Trim()}' -> 中转 {from} -> {to}");
+                return false;
+            }
+            Utils.ShellLog.Write($"SFTP dup (server-side cp): {from} -> {to}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Utils.ShellLog.Write($"SFTP server-side cp 不可用（{ex.Message}）-> 中转 {from} -> {to}");
+            return false;
+        }
     }
 
     public void Dispose()
