@@ -39,6 +39,7 @@
 #define MENU_TERM_WT 13
 #define MENU_TERM_PWSH 14
 #define MENU_TERM_VSCODE 15
+#define MENU_COPY_UNC 16      // 仅 wsl 站点：复制 \\wsl.localhost\<发行版>\… 形式的路径
 #define MENU_CUSTOM_BASE 100
 
 #define MAX_SEL 64
@@ -1738,10 +1739,63 @@ static DWORD WINAPI ClipJobProc(LPVOID p)
     DllRelease();
     return 0;
 }
+// 读 HKCU\Software\ExplorerRemoteFs 下的一个 DWORD 开关，取不到就用缺省值。
+static DWORD ErfWslSetting(PCWSTR name, DWORD dflt)
+{
+    DWORD v = dflt;
+    HKEY k = NULL;
+    if (ERROR_SUCCESS == RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\ExplorerRemoteFs", 0, KEY_READ, &k))
+    {
+        DWORD type = 0, cb = sizeof(v);
+        if (ERROR_SUCCESS != RegQueryValueExW(k, name, NULL, &type, (LPBYTE)&v, &cb)) v = dflt;
+        RegCloseKey(k);
+    }
+    return v;
+}
+
+// Linux 路径 → \\wsl.localhost\<发行版>\<path>。发行版名取站点的 Host 字段
+// （与安装器 FindFirstWslDistro 同源）。返回 FALSE = 不是 wsl 站点 / 参数不全。
+static BOOL ErfWslUncPath(PCWSTR siteName, PCWSTR linuxPath, PWSTR out, UINT cch)
+{
+    if (out && cch) out[0] = 0;
+    if (!siteName || !siteName[0] || !linuxPath || linuxPath[0] != L'/') return FALSE;
+    const FTPSITE *s = FtpSiteFind(siteName);
+    if (!s || _wcsicmp(s->type, L"wsl") != 0 || !s->host[0]) return FALSE;
+    WCHAR flat[700];
+    int n = 0;
+    for (PCWSTR p = linuxPath; *p && n < (int)ARRAYSIZE(flat) - 1; ++p)
+        flat[n++] = (*p == L'/') ? L'\\' : *p;
+    flat[n] = 0;
+    // linuxPath 以 '/' 开头 → flat 以 '\' 开头，正好接在发行版名后面。
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"\\\\wsl.localhost\\%s%s", s->host, flat));
+}
+
 static void OpenRemote(HWND hwnd, PCWSTR site, PCWSTR folder, PCWSTR name, BOOL edit)
 {
     (void)hwnd;  // worker-thread messages use a NULL owner (see DownloadJobProc).
     WCHAR full[700]; JoinPath(folder,name,full,ARRAYSIZE(full));
+
+    // ── WSL 站点：就地打开（9P），不下载临时副本 ────────────────────────────
+    // 开关在 HKCU\Software\ExplorerRemoteFs\WslOpenInPlace（DWORD，缺省 1），
+    // 由客户端「设置 → WSL 优化」写。WSL 的文件本来就在本机可达的 9P 通道上，
+    // 下载一份再打开会制造"我改的是哪一份"的边界感（改动回不到 Linux 侧）。
+    // 只认 wsl 类型站点：sftp/ftp 没有本机可达路径，临时文件仍是唯一正确做法。
+    if (ErfWslSetting(L"WslOpenInPlace", 1))
+    {
+        WCHAR unc[900];
+        if (ErfWslUncPath(site, full, unc, ARRAYSIZE(unc)))
+        {
+            HINSTANCE h = ShellExecuteW(NULL, edit ? L"edit" : L"open", unc, NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)h > 32)
+            {
+                ProbeLog(L"[DBLCLK] wsl 就地打开（9P）'%s'", unc);
+                return;
+            }
+            // 失败常见于发行版没在跑、9P 还没起来 —— 回落原路径，
+            // 不能让用户面对一个静默无反应的双击。
+            ProbeLog(L"[DBLCLK] wsl 就地打开失败 hr=%d，回落临时文件 '%s'", (int)(INT_PTR)h, unc);
+        }
+    }
     WCHAR local[MAX_PATH];
     if(!TempLocalPath(L"Open",site,name,local,ARRAYSIZE(local))) return;
     // The blocking GET runs on a worker thread (2026-09-20); Explorer returns at once.
@@ -3484,6 +3538,13 @@ public:
     InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_COPY_CLIP,ExplorerText(L"menu.copy_clipboard",L"复制到剪贴板",L"Copy to clipboard"));
     InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_COPY_NAME,ExplorerText(L"menu.copy_name",L"复制文件名",L"Copy file name"));
     InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_COPY_NATIVE,ExplorerText(L"menu.copy_remote_path",L"复制远程路径",L"Copy remote path"));
+    {
+        // 只有 wsl 站点有本机可达路径，这条才有意义；开关在设置 → WSL 优化里。
+        const FTPSITE *ss = FtpSiteFind(sel.site);
+        if (ss && _wcsicmp(ss->type, L"wsl") == 0 && ErfWslSetting(L"WslCopyUncMenu", 1))
+            InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_COPY_UNC,
+                        ExplorerText(L"menu.copy_unc_path",L"复制 UNC 路径",L"Copy UNC path"));
+    }
     InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_COPY_FULL,ExplorerText(L"menu.copy_full_path",L"复制完整路径",L"Copy full path"));
     InsertMenuW(m,i++,MF_BYPOSITION|MF_SEPARATOR,0,NULL);
     InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_RCOPY,multi?ExplorerText(L"menu.duplicate_all",L"复制到...（全部）",L"Copy to... (all)"):ExplorerText(L"menu.duplicate",L"复制到...",L"Copy to..."));
@@ -3546,6 +3607,12 @@ public:
         { std::wstring t; for(int k=0;k<sel.count;k++){ if(k)t+=L"\r\n"; t+=sel.names[k]; } CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
     case MENU_COPY_NATIVE:
         { std::wstring t; for(int k=0;k<sel.count;k++){ if(k)t+=L"\r\n"; WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full)); t+=full; } CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
+    case MENU_COPY_UNC:
+        { std::wstring t; for(int k=0;k<sel.count;k++){
+            WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full));
+            WCHAR unc[900];
+            if (ErfWslUncPath(sel.site, full, unc, ARRAYSIZE(unc))) { if(!t.empty()) t+=L"\r\n"; t+=unc; } }
+          if (!t.empty()) CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
     case MENU_COPY_FULL:
         { std::wstring t; for(int k=0;k<sel.count;k++){ if(k)t+=L"\r\n"; WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full)); t+=L"erf:"; t+=sel.site; t+=L":"; t+=full; } CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
     case MENU_RCOPY: ServerCopy(ci->hwnd,sel.site,sel.folder,pnames,sel.count,sel.notify); break;
