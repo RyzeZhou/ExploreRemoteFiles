@@ -49,6 +49,13 @@ public sealed class WslAgentClient
     private readonly string _distro;
     private readonly int _port;
 
+    /// <summary>发行版 IP 缓存（IP 会随 wsl --terminate 变，连不上时清掉重查）。</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> _distroIp = new();
+
+    /// <summary>最近一次探活失败的原因（含两个目标各自的错误）。降级日志带上它，
+    /// 才能区分"agent 没装/没起来"与"起来了但 Windows 够不到"（NAT 网络模式）。</summary>
+    public string? LastProbeError { get; private set; }
+
     public WslAgentClient(string distro, int port = DefaultPort)
     {
         _distro = distro;
@@ -66,6 +73,19 @@ public sealed class WslAgentClient
         catch { return null; }
     }
 
+    /// <summary>安装时用的监听地址（install-agent.ps1 落在令牌旁边）。
+    /// 惰性拉起必须沿用同一个 bind —— NAT 模式下缺省 loopback 会拉起一个连不进去的进程。</summary>
+    private string LoadBind()
+    {
+        try
+        {
+            var s = File.ReadAllText(TokenPath(_distro) + ".bind").Trim();
+            if (s.Length > 0) return s;
+        }
+        catch { }
+        return "loopback";
+    }
+
     // ── 探活 / 惰性拉起 ────────────────────────────────────────────────────
 
     /// <summary>VERSION 握手探活（毫秒级，无令牌需求）。协议不匹配也视为不在场。</summary>
@@ -77,9 +97,16 @@ public sealed class WslAgentClient
             using var s = c.GetStream();
             WriteLine(s, "VERSION");
             var reply = new LineReader(s).ReadLine(TimeSpan.FromMilliseconds(900));
-            return reply is not null && reply.StartsWith($"ERF-AGENT\t{ProtocolVersion}\t", StringComparison.Ordinal);
+            if (reply is not null && reply.StartsWith($"ERF-AGENT\t{ProtocolVersion}\t", StringComparison.Ordinal))
+            {
+                LastProbeError = null;
+                return true;
+            }
+            // 连上了但握手不对：老版本 agent / 端口被别的程序占了 —— 必须与"连不上"区分开
+            LastProbeError = reply is null ? "已连接，VERSION 握手无响应" : $"握手回的是 '{reply}'（协议不匹配？）";
+            return false;
         }
-        catch { return false; }
+        catch (Exception ex) { LastProbeError = ex.Message; return false; }
     }
 
     /// <summary>探活；不在场则免费拉起一次（wsl -u root --daemon）再探活。
@@ -109,6 +136,8 @@ public sealed class WslAgentClient
                 psi.ArgumentList.Add("--daemon");
                 psi.ArgumentList.Add("--port");
                 psi.ArgumentList.Add(_port.ToString());
+                psi.ArgumentList.Add("--bind");
+                psi.ArgumentList.Add(LoadBind());
                 using var p = Process.Start(psi);
                 p?.WaitForExit(5000);   // --daemon：bind 后 fork，父进程即刻退出
             }
@@ -196,21 +225,72 @@ public sealed class WslAgentClient
 
     private TcpClient Connect(TimeSpan timeout, int port)
     {
-        var c = new TcpClient();
+        // 两个目标都试，顺序有讲究：
+        //   1) 127.0.0.1 —— mirrored 网络模式下这条就够（也是 agent 设计时的假设）；
+        //   2) 发行版的 eth0 地址 —— **默认 NAT 模式下 Windows 的 localhost 转发到的就是这个
+        //      地址**，而 agent 只绑 127.0.0.1，所以 Windows 侧连不上（"装了 agent 却不生效"）。
+        // 第 2 条要能成，还得 agent 也 listen 在这个口上（见 src-agent --bind）。
+        Exception? first = null;
+        foreach (var host in Targets())
+        {
+            var c = new TcpClient();
+            try
+            {
+                c.NoDelay = true;   // 请求/响应都是小行：别让 Nagle 攒包
+                var ar = c.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeout))
+                {
+                    c.Dispose();
+                    first ??= new IOException($"连 {host}:{port} 超时");
+                    continue;
+                }
+                c.EndConnect(ar);
+                if (host != "127.0.0.1")
+                    Utils.ShellLog.Write($"[WSLAGENT] 经发行版 IP {host}:{port} 连上（localhost 转发不通 = NAT 网络模式）");
+                return c;
+            }
+            catch (Exception ex)
+            {
+                c.Dispose();
+                first ??= new IOException($"连 {host}:{port} 失败：{ex.Message}");
+                if (host != "127.0.0.1") _distroIp.TryRemove(_distro, out _);   // IP 会随重启变，别留着
+            }
+        }
+        throw first ?? new IOException("erf-agent 连接失败");
+    }
+
+    private IEnumerable<string> Targets()
+    {
+        yield return "127.0.0.1";
+        var ip = DistroIp();
+        if (!string.IsNullOrEmpty(ip)) yield return ip!;
+    }
+
+    /// <summary>发行版在 WSL 网卡上的地址（NAT 模式下 Windows 唯一够得到的入口）。
+    /// 只在 loopback 已经失败时才查（一次 wsl.exe ≈ 90ms 进程税，别白交）。</summary>
+    private string? DistroIp() => _distroIp.GetOrAdd(_distro, static d =>
+    {
         try
         {
-            c.NoDelay = true;   // 请求/响应都是小行：别让 Nagle 攒包
-            var ar = c.BeginConnect("127.0.0.1", port, null, null);
-            if (!ar.AsyncWaitHandle.WaitOne(timeout)) throw new IOException("erf-agent 连接超时");
-            c.EndConnect(ar);
-            return c;
+            var psi = new ProcessStartInfo("wsl.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            };
+            psi.ArgumentList.Add("-d"); psi.ArgumentList.Add(d);
+            psi.ArgumentList.Add("-e"); psi.ArgumentList.Add("hostname"); psi.ArgumentList.Add("-I");
+            using var p = Process.Start(psi);
+            if (p is null || !p.WaitForExit(4000)) return null;
+            // wsl.exe 的编码两代不一致（管理类 UTF-16LE、执行类 UTF-8）—— 不猜，直接去掉 NUL
+            // 两种都能还原（见 AGENTS.md §6 与 4546667/445e9f1）。
+            var raw = p.StandardOutput.ReadToEnd().Replace("\0", "");
+            foreach (var s in raw.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                if (!s.StartsWith("127.") && s.Length > 0) return s.Trim();
         }
-        catch
-        {
-            c.Dispose();
-            throw;
-        }
-    }
+        catch { }
+        return null;
+    });
 
     private static void WriteLine(NetworkStream s, string text)
     {

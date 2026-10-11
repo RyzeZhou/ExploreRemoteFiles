@@ -66,7 +66,7 @@ public sealed class WslFileSystem : IRemoteFileSystem
                 // 「agent 不在」还是「agent 在但慢」。
                 Utils.ShellLog.Write(_agentAlive
                     ? $"[WSLAGENT] probe OK port={WslAgentClient.DefaultPort} distro={Distro}"
-                    : $"[WSLAGENT] probe MISS -> 降级 C1 两段式（agent 未安装/未启动/令牌不符）distro={Distro}");
+                    : $"[WSLAGENT] probe MISS -> 降级 C1 两段式 distro={Distro} 原因={_agent?.LastProbeError ?? "未知"}");
             }
             return _agentAlive ? _agent : null;
         }
@@ -443,27 +443,33 @@ public sealed class WslFileSystem : IRemoteFileSystem
         bool resumed = partLen > 0;
         try
         {
-            using var src = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused);
-            using var dst = new FileStream(partUnc, resumed ? FileMode.Open : FileMode.Create,
-                                           FileAccess.Write, FileShare.Read, 1 << 16);
-            if (resumed)
+            // **改名前必须先关掉写句柄**：自己那个不带 FileShare.Delete 的句柄就是共享冲突的
+            // 持有者。.NET 的文案是"正由另一进程使用"，2026-10-04 的取证因此被带到杀软身上绕了一圈
+            // （FileOps.MoveWithRetry 的退避对这种自锁完全无效 —— 句柄永远不会自己关）。
+            // FileShare.Delete 同时给外部持有者（AV 扫描）留出让 rename 通过的余地。
+            using (var src = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused))
+            using (var dst = new FileStream(partUnc, resumed ? FileMode.Open : FileMode.Create,
+                                            FileAccess.Write, FileShare.Read | FileShare.Delete, 1 << 16))
             {
-                src.Seek(partLen, SeekOrigin.Begin);
-                dst.Seek(partLen, SeekOrigin.Begin);
+                if (resumed)
+                {
+                    src.Seek(partLen, SeekOrigin.Begin);
+                    dst.Seek(partLen, SeekOrigin.Begin);
+                }
+                var buf = new byte[1 << 16];
+                long done = partLen;
+                int n;
+                while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    dst.Write(buf, 0, n);
+                    done += n;
+                    progress?.Invoke(done, total);
+                }
+                dst.Flush();
             }
-            var buf = new byte[1 << 16];
-            long done = partLen;
-            int n;
-            while ((n = src.Read(buf, 0, buf.Length)) > 0)
-            {
-                token.ThrowIfCancellationRequested();
-                dst.Write(buf, 0, n);
-                done += n;
-                progress?.Invoke(done, total);
-            }
-            dst.Flush();
-            // 刚写完就改名：Windows 侧持有者（实测主嫌疑：AV 实时扫描刚落盘的大文件）
-            // 会报共享冲突 —— 有界退避把扫描期让过去（TASK-2026-10-04-01 取证）。
+            // 刚写完就改名：外部持有者（实测主嫌疑：AV 实时扫描刚落盘的大文件）
+            // 仍可能报共享冲突 —— 有界退避把扫描期让过去（TASK-2026-10-04-01 取证）。
             Utils.FileOps.MoveWithRetry(partUnc, MapPath(remotePath), token);
         }
         catch

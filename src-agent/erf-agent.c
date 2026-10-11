@@ -7,7 +7,10 @@
  * 解析器（ITEM 13 列 / POSIX 行 / FAIL: 前缀），Windows 侧解析零新增。
  *
  * 运行模型：
- *   - 只监听 127.0.0.1（WSL 侧 loopback；Windows 经 localhost 转发到达）。
+ *   - 缺省只监听 127.0.0.1（mirrored 网络模式下 Windows 经 localhost 就到得了）。
+ *     **但 WSL2 默认的 NAT 模式下这条不够**：Windows 的 localhost 转发落到的是
+ *     发行版的 eth0 地址，够不到发行版内的 loopback —— 那种环境要 `--bind all`
+ *     （此时唯一门槛是下面的 AUTH 令牌）。
  *   - VERSION 免令牌（探活/握手）；AUTH 通过令牌校验后才服务数据操作。
  *   - fork-per-connection：每连接一个子进程，父进程 accept+收割，无线程。
  *   - --daemon 自守护：先 bind（可重入检查），fork 后父进程立即退出，
@@ -652,7 +655,7 @@ static int probe_alive(int port)
     return n > 0 && strncmp(buf, "ERF-AGENT\t", 10) == 0;
 }
 
-static int make_listener(int port)
+static int make_listener(int port, in_addr_t addr)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -661,7 +664,7 @@ static int make_listener(int port)
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_port = htons((unsigned short)port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* 只绑 loopback */
+    sa.sin_addr.s_addr = addr;      /* 默认 INADDR_LOOPBACK；--bind all 才放开 */
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         int e = errno;
         close(fd);
@@ -684,7 +687,10 @@ static void usage(const char *argv0)
         "用法: %s --daemon [--port N] [--token-file P] [--log-file P] "
         "[--idle-exit SEC] [--foreground]\n"
         "  --daemon        自守护（fork 后台，立即返回；先 bind 再 fork，可重入安全）\n"
-        "  --port N        监听端口（默认 %d，只绑 127.0.0.1）\n"
+        "  --port N        监听端口（默认 %d）\n"
+        "  --bind A        监听地址：loopback（默认，只 127.0.0.1）/ all / 点分 IPv4\n"
+        "                  WSL2 默认 NAT 网络模式下 Windows 走 localhost 转发到的是\n"
+        "                  发行版 eth0，只绑 loopback 时 Windows 连不进来 → 用 --bind all\n"
         "  --token-file P  令牌文件（默认 %s，须存在且非空）\n"
         "  --log-file P    日志（默认 %s，>1MB 截断）\n"
         "  --idle-exit SEC 空闲自退秒数（0=不退，默认 0；C2c 调优项）\n"
@@ -697,6 +703,7 @@ int main(int argc, char **argv)
     int port = DEFAULT_PORT;
     const char *token_file = DEFAULT_TOKEN_FILE;
     const char *log_file = DEFAULT_LOG_FILE;
+    const char *bind_spec = "loopback";
     int daemonize = 0, foreground = 0;
     long idle_exit_sec = 0;
 
@@ -705,11 +712,27 @@ int main(int argc, char **argv)
         if (strcmp(a, "--daemon") == 0) daemonize = 1;
         else if (strcmp(a, "--foreground") == 0) foreground = 1;
         else if (strcmp(a, "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(a, "--bind") == 0 && i + 1 < argc) bind_spec = argv[++i];
         else if (strcmp(a, "--token-file") == 0 && i + 1 < argc) token_file = argv[++i];
         else if (strcmp(a, "--log-file") == 0 && i + 1 < argc) log_file = argv[++i];
         else if (strcmp(a, "--idle-exit") == 0 && i + 1 < argc) idle_exit_sec = atol(argv[++i]);
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown arg: %s\n", a); usage(argv[0]); return 2; }
+    }
+
+    /* 监听地址。默认 loopback 是安全边界，但 **WSL2 默认 NAT 网络模式下 Windows
+       的 localhost 转发落到的是发行版的 eth0 地址**，只绑 127.0.0.1 时 Windows
+       侧根本连不进来（mirrored 模式才通）—— 所以留一个 --bind all 给 NAT 用。
+       放开之后唯一的门槛就是 AUTH 令牌（32 字节随机，两侧落盘）。 */
+    in_addr_t bind_addr;
+    if (strcmp(bind_spec, "loopback") == 0)      bind_addr = htonl(INADDR_LOOPBACK);
+    else if (strcmp(bind_spec, "all") == 0)      bind_addr = htonl(INADDR_ANY);
+    else {
+        bind_addr = inet_addr(bind_spec);        /* 点分 IPv4：绑发行版的某一个口 */
+        if (bind_addr == INADDR_NONE) {
+            fprintf(stderr, "erf-agent: --bind 不认 '%s'（loopback / all / 点分 IPv4）\n", bind_spec);
+            return 2;
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -724,7 +747,7 @@ int main(int argc, char **argv)
     }
 
     /* 先 bind 再守护：可重入检查 + 端口归属一次定案，fork 只继承已就绪 fd。 */
-    int listen_fd = make_listener(port);
+    int listen_fd = make_listener(port, bind_addr);
     if (listen_fd < 0) {
         if (errno == EADDRINUSE) {
             if (probe_alive(port)) {
@@ -753,8 +776,8 @@ int main(int argc, char **argv)
     }
     g_log_stderr = foreground;
     log_open(log_file);
-    log_msg("agent start port=%d token=%s idle_exit=%ld proto=%d",
-            port, token_file, idle_exit_sec, AGENT_PROTO_VERSION);
+    log_msg("agent start port=%d bind=%s token=%s idle_exit=%ld proto=%d",
+            port, bind_spec, token_file, idle_exit_sec, AGENT_PROTO_VERSION);
 
     time_t last_activity = time(NULL);
 

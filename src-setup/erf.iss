@@ -242,7 +242,12 @@ Filename: "{app}\README.txt"; Description: "查看说明文件"; Flags: shellexe
 ; wslagent 任务：调安装脚本注入 agent。**不回显一个安装器窗口**（runhidden）——
 ; 失败信息由脚本自己写日志，用户可在客户端里看到状态；安装器不该在结尾突然
 ; 弹一个黑窗说"失败"。脚本对每个发行版幂等：已注入过就跳过（wsl.conf 含 erf-agent）。
-Filename: "{cmd}"; Parameters: "/c ""{app}\wsl-agent\install-agent.ps1"" -Distro ""{code:FindFirstWslDistro}"" >> ""{userappdata}\ExplorerRemoteFs\agent-install.log"" 2>&1"; \
+;
+; **必须显式点 powershell.exe -File**：`cmd /c "x.ps1"` 不是"运行这个脚本"，而是
+; "按 .ps1 的文件关联打开它"—— 默认关联是记事本，配上 runhidden 就是**静默什么都不做**。
+; 这一行原来正是这么写的，所以勾了 wslagent 也从来没注入成功过（与文件头 30 行
+; "自动化测试为什么没发现"同一类错误：能跑通的路径和被测的路径不是同一条）。
+Filename: "{cmd}"; Parameters: "/c ""{sys}\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""{app}\wsl-agent\install-agent.ps1"" -Distro ""{code:FindFirstWslDistro}"" >> ""{userappdata}\ExplorerRemoteFs\agent-install.log"" 2>&1"; \
     Flags: runhidden; Tasks: wslagent
 
 [UninstallRun]
