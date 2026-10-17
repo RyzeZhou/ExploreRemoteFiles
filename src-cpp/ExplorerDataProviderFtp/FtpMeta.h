@@ -1121,9 +1121,13 @@ struct FtpDbTx
 };
 
 // 每次调用真开一次连接，用完由 FtpDbTx 关掉 —— 这里**不留任何常驻句柄**。
-// （旧实现缓存一个进程级连接并记一次失败状态，那正是"删除缓存必然报占用"的根因。）
+// 但"确保 schema / 一次性清扫"仍然只做一次（用进程级 bool 记，不记句柄）：
+// 2026-10-17 我第一版把 DDL+PRAGMA+Sweep 全搬进每次打开，结果每次列目录都要跑一遍建表和
+// 一次扫表清扫，用户实测"初开和滚动慢到以前的 3 倍"。`journal_mode=WAL` 写在库文件头里，
+// 是持久的，不必每次重设；`busy_timeout` 是连接级的，必须每次设。
 inline sqlite3 *FtpDbOpenOnce()
 {
+    static bool s_schemaEnsured = false;
     sqlite3 *db = NULL;
     AcquireSRWLockExclusive(&FtpDbLock());
     WCHAR dir[MAX_PATH] = {}, file[MAX_PATH] = {};
@@ -1131,6 +1135,8 @@ inline sqlite3 *FtpDbOpenOnce()
         SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\erf-cache.db", dir)))
     {
         std::string path = FtpUtf8(file);
+        // 库文件被「删除全部缓存」删掉过 → 新建的那份没有表，必须重新走一次 DDL。
+        if (INVALID_FILE_ATTRIBUTES == GetFileAttributesW(file)) s_schemaEnsured = false;
         if (path.size() &&
             sqlite3_open_v2(path.c_str(), &db,
                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK)
@@ -1151,8 +1157,13 @@ inline sqlite3 *FtpDbOpenOnce()
                 "  name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,"
                 "  is_folder INTEGER NOT NULL, PRIMARY KEY(job_id, idx));";
             char *err = NULL;
-            if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
+            if (s_schemaEnsured)
             {
+                // 已经确保过：什么都不做（这才是"每次打开很便宜"的关键）
+            }
+            else if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
+            {
+                s_schemaEnsured = true;
                 FtpLegacyCacheSweep();
             }
             else
