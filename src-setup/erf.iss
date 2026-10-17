@@ -258,7 +258,7 @@ Filename: "{cmd}"; Parameters: "/c ""{sys}\WindowsPowerShell\v1.0\powershell.exe
 ; 2026-09-18 的黑屏事故就是这么来的），也**不碰 AutoRestartShell**（不把它写成 0，
 ; 所以就算这里没拉回来，Windows 自己也会把 explorer 起回来）。
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-    Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process; Start-Sleep -Milliseconds 900; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }"""; \
+    Parameters: "-NoProfile -Command ""Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process"""; \
     Flags: runhidden; Tasks: restartshell
 
 [UninstallRun]
