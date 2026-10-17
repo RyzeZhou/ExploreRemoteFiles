@@ -1018,6 +1018,40 @@ try
                  m_nLevel, m_szSiteName, m_szRemotePath, component, (UINT)items.size(), (UINT)fresh.size());
         items.swap(fresh);
     }
+    // 名字不在列表里也不等于"没有"：列表可能来自磁盘快照/缓存，服务器也可能不把某一项
+    // 回给我们（隐藏项、快照过期）。这里再兜一次**有界**的直接 stat（不起 CLI 进程、
+    // 1.2 秒上限、每进程 30 秒最多 6 次），命中就按真值建 ID。
+    // 用户实测的 erf:A100pt:/mnt/sdb1/zhou/.conda 报 0x80070002 正是从这条漏过去的。
+    {
+        WCHAR candidate[512];
+        FTPENTRY missMeta = {};
+        ChildRemotePath(m_szRemotePath, component, candidate, ARRAYSIZE(candidate));
+        if (FtpStatProbe(m_szSiteName, candidate, &missMeta))
+        {
+            ErfProbeLog(L"[PARSE] LIST-MISS -> 直接 stat 命中 site='%s' path='%s' folder=%d link=%d",
+                        m_szSiteName, candidate, missMeta.fIsFolder, missMeta.fIsSymlink);
+            PIDLIST_RELATIVE current = NULL;
+            hr = CreateChildID(component, m_nLevel + 1, 1, 3, missMeta.fIsFolder, &current);
+            if (SUCCEEDED(hr))
+            {
+                if (next && *next)
+                {
+                    IShellFolder *child = NULL;
+                    hr = BindToObject(current, pbc, IID_PPV_ARGS(&child));
+                    if (SUCCEEDED(hr))
+                    {
+                        PIDLIST_RELATIVE tail = NULL;
+                        hr = child->ParseDisplayName(hwnd, pbc, next, pchEaten, &tail, pdwAttributes);
+                        if (SUCCEEDED(hr)) { *ppidl = ILCombine(current, tail); ILFree(tail); }
+                        child->Release();
+                    }
+                    ILFree(current);
+                }
+                else *ppidl = current;
+            }
+            if (SUCCEEDED(hr)) return hr;
+        }
+    }
     ProbeLog(L"[PARSE] NOT-FOUND level=%d site='%s' path='%s' name='%s' items=%u", m_nLevel, m_szSiteName, m_szRemotePath, component, (UINT)items.size());
     return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 }

@@ -366,9 +366,14 @@ public partial class App : System.Windows.Application
             ErfLog($"resolve target through namespace; hr=0x{targetResult:X8}; relative=0x{relativePidl.ToInt64():X}");
             if (targetResult < 0)
             {
+                // 这句一直是硬编码英文（用户实测截图里就是它）。顺带把两种真实原因写清楚：
+                // 路径不存在，或它的某个上级目录不可列/无权限 —— 后者在远程站点很常见。
                 MessageBox.Show(
-                    $"Unable to resolve ERF address '{address}' (0x{targetResult:X8}).",
-                    "Explorer Remote FS", MessageBoxButton.OK, MessageBoxImage.Error);
+                    Ui.IsEnglish
+                        ? $"Unable to resolve ERF address '{address}' (0x{targetResult:X8})."
+                        : $"打不开这个易远传地址：\n{address}\n\n错误 0x{targetResult:X8}：路径不存在，"
+                          + "或它的某个上级目录无权限访问（列不出目录）。",
+                    Ui.IsEnglish ? "Explorer Remote FS" : "易远传", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 

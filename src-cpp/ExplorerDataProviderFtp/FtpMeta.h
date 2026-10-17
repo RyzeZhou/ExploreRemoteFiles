@@ -2086,13 +2086,13 @@ inline BOOL FtpStatProbe(PCWSTR site, PCWSTR fullPath, FTPENTRY *out)
     // 这条走的是 shell 的解析路径（ParseDisplayName），**必须便宜且有界**：
     //   * 不起 CLI 子进程（一次 CLI = 一次全新登录，秒级，正是"每个目录转 3 秒"的量级）；
     //   * 桥接超时压到 1.2 秒；
-    //   * 每个进程 30 秒内最多问 6 次 —— 问不到就退回原来的"报找不到"，
+    //   * 每个进程 30 秒内最多问 12 次 —— 问不到就退回原来的"报找不到"，
     //     因为这只该在"父目录确实不可列"的地址栏直达场景里兜一次底。
     static volatile LONG s_budget = 0;
     static volatile ULONGLONG s_window = 0;
     ULONGLONG now = GetTickCount64();
     if (now - s_window > 30000) { s_window = now; s_budget = 0; }
-    if (InterlockedIncrement(&s_budget) > 6)
+    if (InterlockedIncrement(&s_budget) > 12)
     {
         ProbeLog(L"[STAT] 限流跳过 site='%s' path='%s'（30 秒内已问过 6 次）", site, fullPath);
         return FALSE;
