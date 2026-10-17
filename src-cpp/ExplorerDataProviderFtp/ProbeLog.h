@@ -128,36 +128,46 @@ inline void ErfCacheEpochTick()
 }
 
 inline void ProbeLog(const wchar_t *fmt, ...){
-    ErfCacheEpochTick();
-    FILE *&s_f = *ProbeLogFileSlot();
+    // 句柄**保留**（性能）+ 以 FILE_SHARE_DELETE 打开（随时可被外部删除）
+    // + 每 2 秒查一次路径，被删掉就重开。三条各挡一个实测过的坑：
+    //   * 每行 open/close：一次枚举上千行 → 上千次文件开合，ERF 窗口初开明显卡
+    //     （2026-10-17 就这么写过，同一根因在 2026-09-02 也翻过车：IO 风暴冻住 explorer）。
+    //   * 长期句柄但不带 FILE_SHARE_DELETE：外部既删不掉也改不了名（实测 rename 也被拒），
+    //     那就是"退出 ERF 服务程序还是删不掉缓存"的成因。
+    //   * 只带 share-delete 而不查路径：外部删除后本进程继续往孤儿文件里写，日志静默消失。
+    // 于是"占用"这个状态不存在（随时删得掉），又不必为每行付出开合的代价。
+    static ULONGLONG s_lastAliveCheck = 0;
     CRITICAL_SECTION &s_lock = ProbeLogCs();
+    FILE *&s_f = *ProbeLogFileSlot();
+    const wchar_t *path = ProbeLogPath();
+    if (!path[0]) return;
     EnterCriticalSection(&s_lock);
-    if (!s_f)
+    ULONGLONG now = GetTickCount64();
+    if (s_f && now - s_lastAliveCheck > 2000)
     {
-        // ccs=UTF-8 不能省（见上）：改成 CreateFile 之后仍然走 CRT 文本层，行为一致。
-        const wchar_t *path = ProbeLogPath();
-        if (path[0]) s_f = OpenSharedLogFile(path);
+        s_lastAliveCheck = now;
+        if (INVALID_FILE_ATTRIBUTES == GetFileAttributesW(path))
+        {
+            fclose(s_f);       // 已被外部删走/移走：丢掉孤儿句柄，下面重开新文件
+            s_f = NULL;
+        }
+    }
+    if (!s_f) s_f = OpenSharedLogFile(path);
+    if (s_f && _ftelli64(s_f) > 40LL * 1024 * 1024)
+    {
+        // 4MB 就从头覆盖会抹掉"多用几天再回看"的现场；抬到 40MB，取证走按天的 erf-probe。
+        fclose(s_f);
+        s_f = OpenSharedLogFile(path, true);
     }
     if (s_f)
     {
-        // Rotate: if the log has grown past ~4 MB, truncate it and start over.
-        if (_ftelli64(s_f) > 4LL * 1024 * 1024)
-        {
-            fclose(s_f);
-            const wchar_t *path = ProbeLogPath();
-            s_f = path[0] ? OpenSharedLogFile(path, true) : NULL;
-        }
-        if (s_f)
-        {
-            // ms timestamp prefix so navigation "busy windows" can be measured.
-            fwprintf(s_f, L"[%llu] ", GetTickCount64());
-            va_list args;
-            va_start(args, fmt);
-            vfwprintf(s_f, fmt, args);
-            va_end(args);
-            fwprintf(s_f, L"\n");
-            fflush(s_f);
-        }
+        fwprintf(s_f, L"[%llu] ", now);
+        va_list args;
+        va_start(args, fmt);
+        vfwprintf(s_f, fmt, args);
+        va_end(args);
+        fwprintf(s_f, L"\n");
+        fflush(s_f);
     }
     LeaveCriticalSection(&s_lock);
 }

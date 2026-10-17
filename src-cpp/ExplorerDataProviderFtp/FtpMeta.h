@@ -1103,79 +1103,74 @@ inline std::string FtpUtf8(PCWSTR w)
     return s;
 }
 inline SRWLOCK &FtpDbLock() { static SRWLOCK lock = SRWLOCK_INIT; return lock; }
-inline sqlite3 *&FtpDbHandle() { static sqlite3 *v = NULL; return v; }
-inline LONG &FtpDbState() { static LONG v = 0; return v; }   // 0=未尝试 1=可用 -1=失败
 
-// 「删除全部缓存」的释放钩子（2026-10-17）：关掉本进程的长期 sqlite 连接，
-// 让 explorer 不再攥着 erf-cache.db —— 钩子里**不能写日志**，否则会把刚释放的
-// 日志句柄又开回来（日志由 ErfCacheEpochTick 在钩子之后统一释放）。
-inline void ErfReleaseCacheHandles()
-{
-    AcquireSRWLockExclusive(&FtpDbLock());
-    if (FtpDbHandle()) { sqlite3_close(FtpDbHandle()); FtpDbHandle() = NULL; }
-    FtpDbState() = 0;
-    ReleaseSRWLockExclusive(&FtpDbLock());
-}
+// 目录快照库：**不再缓存长期句柄**（2026-10-17 改，实测驱动）。
+// 为什么必须这样：本 DLL 会被每一个加载命名空间的进程各加载一份 —— Win11 里每个文件夹
+// 窗口往往是独立的 explorer.exe，别的程序的"打开/另存"对话框也算。只要这里存一个常驻
+// sqlite 连接，"删除全部缓存"就变成"要等 N 个进程各自恰好执行一次释放逻辑"；用户实测
+// 手动重启资源管理器仍删不掉，就是这个原因。sqlite 打开是本地毫秒级操作，随用随开随关之后
+// "占用"这个状态根本不存在，也就不需要 CacheEpoch / 重试 / 改名让位那一整套协作。
+inline sqlite3 *FtpDbOpenOnce();   // 定义在下面（FtpDbTx 的构造要调它，先声明）
 
-// 懒打开、同进程共享一个连接（SQLITE_OPEN_FULLMUTEX：任意线程调用都安全）。
-// 打开/建表失败只记住失败，绝不让缓存问题拖垮 Shell 调用。
-inline sqlite3 *FtpDb()
+struct FtpDbTx
 {
-    sqlite3 *&s_db = FtpDbHandle();
-    LONG &s_state = FtpDbState();
-    ErfCacheReleaseHook() = ErfReleaseCacheHandles;   // 注册一次，供 CacheEpoch 变更时回调
-    if (s_state == 1) return s_db;
+    sqlite3 *db;
+    FtpDbTx() : db(nullptr) { db = FtpDbOpenOnce(); }
+    ~FtpDbTx() { if (db) sqlite3_close(db); }
+    operator sqlite3 *() const { return db; }
+};
+
+// 每次调用真开一次连接，用完由 FtpDbTx 关掉 —— 这里**不留任何常驻句柄**。
+// （旧实现缓存一个进程级连接并记一次失败状态，那正是"删除缓存必然报占用"的根因。）
+inline sqlite3 *FtpDbOpenOnce()
+{
+    sqlite3 *db = NULL;
     AcquireSRWLockExclusive(&FtpDbLock());
-    if (s_state == 0)
+    WCHAR dir[MAX_PATH] = {}, file[MAX_PATH] = {};
+    if (FtpMetadataCacheDirectory(dir, ARRAYSIZE(dir)) &&
+        SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\erf-cache.db", dir)))
     {
-        s_state = -1;
-        WCHAR dir[MAX_PATH] = {}, file[MAX_PATH] = {};
-        if (FtpMetadataCacheDirectory(dir, ARRAYSIZE(dir)) &&
-            SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\erf-cache.db", dir)))
+        std::string path = FtpUtf8(file);
+        if (path.size() &&
+            sqlite3_open_v2(path.c_str(), &db,
+                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK)
         {
-            std::string path = FtpUtf8(file);
-            sqlite3 *db = NULL;
-            if (path.size() &&
-                sqlite3_open_v2(path.c_str(), &db,
-                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK)
+            sqlite3_busy_timeout(db, 4000);
+            static const char kSchema[] =
+                "PRAGMA journal_mode=WAL;"
+                "PRAGMA synchronous=NORMAL;"
+                "PRAGMA temp_store=MEMORY;"
+                "CREATE TABLE IF NOT EXISTS dir_cache("
+                "  site TEXT NOT NULL, path TEXT NOT NULL, tick INTEGER NOT NULL,"
+                "  items BLOB NOT NULL, PRIMARY KEY(site, path));"
+                "CREATE TABLE IF NOT EXISTS tickets("
+                "  job_id TEXT PRIMARY KEY, created INTEGER NOT NULL, direction TEXT NOT NULL,"
+                "  last_dest TEXT NOT NULL DEFAULT '', done_files TEXT NOT NULL DEFAULT '');"
+                "CREATE TABLE IF NOT EXISTS ticket_items("
+                "  job_id TEXT NOT NULL, idx INTEGER NOT NULL, site TEXT NOT NULL, remote TEXT NOT NULL,"
+                "  name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,"
+                "  is_folder INTEGER NOT NULL, PRIMARY KEY(job_id, idx));";
+            char *err = NULL;
+            if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
             {
-                sqlite3_busy_timeout(db, 4000);
-                static const char kSchema[] =
-                    "PRAGMA journal_mode=WAL;"
-                    "PRAGMA synchronous=NORMAL;"
-                    "PRAGMA temp_store=MEMORY;"
-                    "CREATE TABLE IF NOT EXISTS dir_cache("
-                    "  site TEXT NOT NULL, path TEXT NOT NULL, tick INTEGER NOT NULL,"
-                    "  items BLOB NOT NULL, PRIMARY KEY(site, path));"
-                    "CREATE TABLE IF NOT EXISTS tickets("
-                    "  job_id TEXT PRIMARY KEY, created INTEGER NOT NULL, direction TEXT NOT NULL,"
-                    "  last_dest TEXT NOT NULL DEFAULT '', done_files TEXT NOT NULL DEFAULT '');"
-                    "CREATE TABLE IF NOT EXISTS ticket_items("
-                    "  job_id TEXT NOT NULL, idx INTEGER NOT NULL, site TEXT NOT NULL, remote TEXT NOT NULL,"
-                    "  name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,"
-                    "  is_folder INTEGER NOT NULL, PRIMARY KEY(job_id, idx));";
-                char *err = NULL;
-                if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
-                {
-                    s_db = db; s_state = 1;
-                    FtpLegacyCacheSweep();
-                }
-                else
-                {
-                    ProbeLog(L"[DB] schema failed: %hs", err ? err : "?");
-                    sqlite3_free(err);
-                    sqlite3_close(db);
-                }
+                FtpLegacyCacheSweep();
             }
             else
             {
-                ProbeLog(L"[DB] open failed: %hs", db ? sqlite3_errmsg(db) : "");
-                if (db) sqlite3_close(db);
+                ProbeLog(L"[DB] schema failed: %hs", err ? err : "?");
+                sqlite3_free(err);
+                sqlite3_close(db);
+                db = NULL;
             }
+        }
+        else
+        {
+            ProbeLog(L"[DB] open failed: %hs", db ? sqlite3_errmsg(db) : "");
+            if (db) { sqlite3_close(db); db = NULL; }
         }
     }
     ReleaseSRWLockExclusive(&FtpDbLock());
-    return (s_state == 1) ? s_db : NULL;
+    return db;
 }
 
 // maxAgeMs = 0 表示不限年龄；>0 且超龄时返回 FALSE，但**绝不删行**（见上面
@@ -1185,7 +1180,7 @@ inline BOOL FtpDiskCacheLoad(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> &it
 {
     items.clear(); if (ageMsOut) *ageMsOut = 0;
 
-    sqlite3 *db = FtpDb(); if (!db) return FALSE;
+    FtpDbTx dbTx; sqlite3 *db = dbTx.db;   // 用完自动关（不留可被占用的句柄） if (!db) return FALSE;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, "SELECT tick, items FROM dir_cache WHERE site=?1 AND path=?2",
                            -1, &st, NULL) != SQLITE_OK) return FALSE;
@@ -1245,7 +1240,7 @@ inline void FtpDiskCacheStore(PCWSTR site, PCWSTR path, const FTPENTRY *items, i
     // 它值得缓存"的凭证，首屏照常吃。
     if (FtpSiteIsWsl(site) && !FtpWslIsCacheWorthy(site, path)) return;
     if (count < 0 || count > 100000 || (count && !items)) return;
-    sqlite3 *db = FtpDb(); if (!db) return;
+    FtpDbTx dbTx; sqlite3 *db = dbTx.db;   // 用完自动关（不留可被占用的句柄） if (!db) return;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db,
             "INSERT INTO dir_cache(site, path, tick, items) VALUES(?1, ?2, ?3, ?4) "
@@ -1265,7 +1260,7 @@ inline void FtpDiskCacheStore(PCWSTR site, PCWSTR path, const FTPENTRY *items, i
 }
 inline void FtpDiskCacheClear()
 {
-    sqlite3 *db = FtpDb();
+    FtpDbTx dbTx; sqlite3 *db = dbTx.db;   // 用完自动关（不留可被占用的句柄）
     if (db) sqlite3_exec(db, "DELETE FROM dir_cache", NULL, NULL, NULL);
     FtpLegacyCacheSweep();      // 顺带清掉旧版遗留文件（正常情况下 FtpDb 初始化时已经清过）
 }
@@ -2257,7 +2252,7 @@ inline void FtpCacheTouch(PCWSTR site, PCWSTR path)
     for (auto &e : FtpCacheEntries())
         if (0 == StrCmp(e.path, key) && 0 == StrCmp(e.site, site)) { e.tick = now; break; }
     ReleaseSRWLockExclusive(&FtpCacheLock());
-    sqlite3 *db = FtpDb();
+    FtpDbTx dbTx; sqlite3 *db = dbTx.db;   // 用完自动关（不留可被占用的句柄）
     if (db)
     {
         FILETIME ft = {}; GetSystemTimeAsFileTime(&ft);
