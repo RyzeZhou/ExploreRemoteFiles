@@ -246,6 +246,20 @@ static BOOL GetItemMeta(PCWSTR site, PCWSTR path, PCWSTR name, ITEMDATA *out,
         // now; the UPDATEDIR notify re-reads it once the listing lands.
         ProbeLog(L"[MISS] GetItemMeta deferred(cold) site='%s' path='%s' name='%s'",
                  site ? site : L"", full, name);
+        {
+            // 取证（限流：同目录 2 秒最多一行）：这一行出现 = 第一屏有一项拿不到元数据。
+            // 用户报的"只有名称列有内容"就是它大面积出现、而 UPDATEDIR 又没来救场的形态。
+            static WCHAR s_lastPath[600] = {};
+            static ULONGLONG s_lastTick = 0;
+            ULONGLONG now = GetTickCount64();
+            if (0 != StrCmpW(s_lastPath, full) || now - s_lastTick > 2000)
+            {
+                StringCchCopyW(s_lastPath, ARRAYSIZE(s_lastPath), full);
+                s_lastTick = now;
+                ErfProbeLog(L"[COL] 元数据缺失(冷) site='%s' path='%s' 首个缺名='%s'（已请后台预取，等 UPDATEDIR 补列）",
+                            site ? site : L"", full, name);
+            }
+        }
         // **必须把所在目录的 PIDL 传下去**：只补缓存不发 UPDATEDIR，视图就永远停在
         // "只有名称列"上（缓存其实已经好了，F5 才显示 —— 用户 2026-10-11 报的偶发现象，
         // 上面那句注释描述的正是本该发生、但当时没发生的动作）。
@@ -716,6 +730,15 @@ ULONG CFolderViewImplFolder::Release()
     return cRef;
 }
 
+// 子段的路径：与 BindToObject 建子文件夹时**必须同一条规则**（站点根是 "/" 时不能拼出 "//x"）。
+static void ChildRemotePath(PCWSTR parent, PCWSTR name, PWSTR out, UINT cch)
+{
+    if (!parent[0] || (parent[0] == L'/' && !parent[1]))
+        StringCchPrintf(out, cch, L"/%s", name);
+    else
+        StringCchPrintf(out, cch, L"%s/%s", parent, name);
+}
+
 //  Translates a display name into an item identifier list.
 HRESULT CFolderViewImplFolder::ParseDisplayName(HWND hwnd, IBindCtx *pbc, PWSTR pszName,
                                                 ULONG *pchEaten, PIDLIST_RELATIVE *ppidl, ULONG *pdwAttributes)
@@ -917,6 +940,38 @@ try
         // Round-trip contract: Explorer resolves an item's FORPARSING name back
         // through ParseDisplayName to verify identity. A failure here makes the
         // item look invalid/reconciling to the shell.
+        //
+        // 但"父目录列不出来"不等于这一段不存在：它可以只是**可穿越、不可列**
+        // （/mnt/sdb1 这类 711），而 /mnt/sdb1/zhou 本身完全可访问。这时改成直接问
+        // 这一段自己 —— 与 WinSCP 对齐：直达深层路径靠 stat 全路径，不靠逐段列祖先。
+        WCHAR candidate[512];
+        FTPENTRY meta = {};
+        ChildRemotePath(m_szRemotePath, component, candidate, ARRAYSIZE(candidate));
+        if (FtpStatProbe(m_szSiteName, candidate, &meta))
+        {
+            ProbeLog(L"[PARSE] LIST-FAIL -> direct stat hit level=%d site='%s' path='%s' folder=%d link=%d",
+                     m_nLevel, m_szSiteName, candidate, meta.fIsFolder, meta.fIsSymlink);
+            PIDLIST_RELATIVE current = NULL;
+            hr = CreateChildID(component, m_nLevel + 1, 1, 3, meta.fIsFolder, &current);
+            if (SUCCEEDED(hr))
+            {
+                if (next && *next)
+                {
+                    IShellFolder *child = NULL;
+                    hr = BindToObject(current, pbc, IID_PPV_ARGS(&child));
+                    if (SUCCEEDED(hr))
+                    {
+                        PIDLIST_RELATIVE tail = NULL;
+                        hr = child->ParseDisplayName(hwnd, pbc, next, pchEaten, &tail, pdwAttributes);
+                        if (SUCCEEDED(hr)) { *ppidl = ILCombine(current, tail); ILFree(tail); }
+                        child->Release();
+                    }
+                    ILFree(current);
+                }
+                else *ppidl = current;
+            }
+            if (SUCCEEDED(hr)) return hr;
+        }
         ProbeLog(L"[PARSE] LIST-FAIL level=%d site='%s' path='%s' name='%s'", m_nLevel, m_szSiteName, m_szRemotePath, component);
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     }
@@ -1014,6 +1069,11 @@ try
         BOOL haveSnap;
         ULONGLONG snapAgeMs = 0;
         haveSnap = FtpCachePeekAllOrDisk(m_szSiteName, m_szRemotePath, snapshot, &snapAgeMs);
+        // 取证：用户报的"只有名称列 / 其他列空"都发生在这一次枚举的冷热边界上。
+        // 这行记下：命中来源（内存/磁盘/无）、条目数、快照年龄；紧接着的 [COL] 行
+        // 会记下第一屏有多少项还拿不到元数据 —— 两者对齐就能看出是"列表没到"还是"到了但列没刷"。
+        ErfProbeLog(L"[ENUM] 枚举 site='%s' path='%s' hit=%d items=%u snapAgeMs=%llu flags=0x%X",
+                    m_szSiteName, m_szRemotePath, haveSnap, (UINT)snapshot.size(), snapAgeMs, grfFlags);
         // MRU 记录 + 到点触发静默重验（无变化只续期、有变化才刷视图）。
         FtpMruTouch(m_szSiteName, m_szRemotePath, m_pidl);
         FtpMruPassIfDue();
@@ -1195,7 +1255,6 @@ try
         hr = _GetName(pidl, name, ARRAYSIZE(name));
         if (SUCCEEDED(hr))
         {
-            WCHAR childPath[512];
             CFolderViewImplFolder *child = NULL;
             if (m_nLevel == 0)
             {
@@ -1216,12 +1275,21 @@ try
             }
             else
             {
-                if (!m_szRemotePath[0] || (m_szRemotePath[0] == L'/' && !m_szRemotePath[1]))
-                    StringCchPrintf(childPath, ARRAYSIZE(childPath), L"/%s", name);
-                else
-                    StringCchPrintf(childPath, ARRAYSIZE(childPath), L"%s/%s", m_szRemotePath, name);
+                WCHAR childPath[512];
+                ChildRemotePath(m_szRemotePath, name, childPath, ARRAYSIZE(childPath));
                 child = new (std::nothrow) CFolderViewImplFolder(m_nLevel + 1, m_szSiteName, childPath);
                 hr = child ? S_OK : E_OUTOFMEMORY;
+                // 取证：Explorer 的每文件夹视图状态（bag）是按**绝对 PIDL 的字节**认目录的。
+                // 这行把"同一个目录这次用的是哪一份字节"打出来（cb / fIsFolder / fAbsRoot）。
+                // 如果同一个 path 出现两种 cb 或两种 fIsFolder，就是"没改过视图却被固定"的现场证据。
+                {
+                    PCFVITEMID ours = IsOursItem(pidl);
+                    ErfProbeLog(L"[BAG] 进入子目录 site='%s' path='%s' name='%s' pidlCb=%u folder=%d absRoot=%d level=%d",
+                                m_szSiteName, childPath, name,
+                                ours ? (UINT)((const PIDLIST_RELATIVE)pidl)->mkid.cb : 0u,
+                                ours ? (int)ours->fIsFolder : -1,
+                                ours && m_nLevel == 0 ? (int)ours->fAbsRoot : -1, m_nLevel + 1);
+                }
             }
             if (SUCCEEDED(hr))
             {
@@ -1769,6 +1837,12 @@ try
             // are adding it so we can enable searching within our
             // namespace.
             hr = CFolderViewCB_CreateInstance(IID_PPV_ARGS(&csfv.psfvcb));
+            // 取证：一次"建视图"对应一次用户可见的目录打开。紧接着有没有出现
+            // [VIEW] GetViewMode 被问到，就是"这个文件夹有没有已存在的 bag"的判据 ——
+            // 用户报的"没改过视图却被固定成非详细信息视图"，第一次打开就落到旧 bag，
+            // 只能靠这条区分。（2026-10-17）
+            ErfProbeLog(L"[VIEW] 建视图 site='%s' path='%s' level=%d hwnd=%p cb=%p hr=0x%08X",
+                        m_szSiteName, m_szRemotePath, m_nLevel, hwnd, csfv.psfvcb, hr);
             if (SUCCEEDED(hr))
             {
                 hr = SHCreateShellFolderView(&csfv, (IShellView**)ppv);
@@ -3216,8 +3290,19 @@ public:
     // IFolderViewSettings
     IFACEMETHODIMP GetColumnPropertyList(REFIID /* riid */, void **ppv)
         { *ppv = NULL; return E_NOTIMPL; }
-    IFACEMETHODIMP GetGroupByProperty(PROPERTYKEY * /* pkey */, BOOL * /* pfGroupAscending */)
-        { return E_NOTIMPL; }
+    IFACEMETHODIMP GetGroupByProperty(PROPERTYKEY *pkey, BOOL *pfGroupAscending)
+    {
+        // 我们这一侧没有"分组"语义：列是 BTH 合成属性，按它们分组会把所有项落进
+        // 「(未指定)」那个可折叠分组（用户报的现场之一）。这里明确回答"不分组"，
+        // Explorer 就不再用 bag 里那份历史分组状态覆盖视图；视图模式仍按每个文件夹
+        // 持久化的选择走（见 GetViewMode 的注释）。
+        if (!pkey || !pfGroupAscending) return E_POINTER;
+        pkey->fmtid = GUID_NULL;
+        pkey->pid = 0;
+        *pfGroupAscending = FALSE;
+        ErfProbeLog(L"[VIEW] GetGroupByProperty 被问到 -> 不分组（GUID_NULL）");
+        return S_OK;
+    }
     // Default logical view mode (settings: "DefaultViewMode" under
     // HKCU\Software\ExplorerRemoteFs; values icons|list|details|tiles|content).
     // Returns the folder's default view for the FIRST time a view is created;
@@ -3226,6 +3311,7 @@ public:
     {
         if (!plvm) return E_POINTER;
         *plvm = ReadDefaultViewMode();
+        ErfProbeLog(L"[VIEW] GetViewMode 被问到 -> %d（同一次建视图没出现这行 = Explorer 用的是本文件夹的 bag 状态）", (int)*plvm);
         return S_OK;
     }
     IFACEMETHODIMP GetIconSize(UINT * /* puIconSize */)

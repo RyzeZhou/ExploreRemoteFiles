@@ -70,6 +70,7 @@
                     <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
                 <TextBlock x:Name="WinScpPathLabel" VerticalAlignment="Center"/>
@@ -95,7 +96,12 @@
                 <TextBox x:Name="MruIntervalBox" Grid.Row="8" Grid.Column="1" Margin="0,14,8,0"/>
                 <TextBlock x:Name="MruMaxLabel" Grid.Row="9" VerticalAlignment="Center" Margin="0,10,0,0"/>
                 <TextBox x:Name="MruMaxBox" Grid.Row="9" Grid.Column="1" Margin="0,14,8,0"/>
-                <TextBlock x:Name="CachesHintText" Grid.Row="10" Grid.ColumnSpan="3" TextWrapping="Wrap"
+                <!-- 陈旧快照没有别的自救口子：某个目录被"只有名称列/视图固定"之后只能清缓存重来。 -->
+                <Button x:Name="ClearDirCacheButton" Grid.Row="10" Grid.Column="2" Click="OnClearDirCache"
+                        Padding="14,5" Margin="0,16,0,0"/>
+                <Button x:Name="DeleteLogsButton" Grid.Row="10" Grid.Column="1" Click="OnDeleteLogs"
+                        Padding="14,5" HorizontalAlignment="Left" Margin="0,16,0,0"/>
+                <TextBlock x:Name="CachesHintText" Grid.Row="11" Grid.ColumnSpan="3" TextWrapping="Wrap"
                            Foreground="#666" Margin="0,18,0,0" VerticalAlignment="Top"/>
             </Grid>
 
@@ -146,6 +152,32 @@
                 <TextBlock x:Name="WslStatusText" TextWrapping="Wrap" Foreground="#444" Margin="0,8,0,0"/>
                 <Button x:Name="WslProbeButton" Click="OnWslProbe" Padding="14,5"
                         HorizontalAlignment="Left" Margin="0,14,0,0"/>
+
+                <!-- erf-agent：装没装 / 配没配 / 活没活 是三件事，分开显示才能知道下一步做什么 -->
+                <TextBlock x:Name="WslAgentHeader" FontWeight="Bold" Margin="0,18,0,0"/>
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock x:Name="WslDistroLabel" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="WslDistroBox" Grid.Column="1" Margin="0,4"/>
+                    <TextBlock x:Name="WslBindLabel" Grid.Row="1" VerticalAlignment="Center" Margin="0,10,0,0"/>
+                    <ComboBox x:Name="WslBindBox" Grid.Row="1" Grid.Column="1" Margin="0,14,0,4" SelectedValuePath="Tag">
+                        <ComboBoxItem Tag="loopback">loopback（默认；mirrored 网络模式可用）</ComboBoxItem>
+                        <ComboBoxItem Tag="all">all（NAT 网络模式必须用这个）</ComboBoxItem>
+                    </ComboBox>
+                    <StackPanel Grid.Row="2" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,14,0,0">
+                        <Button x:Name="WslCheckButton" Click="OnWslAgentCheck" Padding="14,5"/>
+                        <Button x:Name="WslInstallButton" Click="OnWslAgentInstall" Padding="14,5" Margin="10,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock x:Name="WslAgentStateText" Grid.Row="3" Grid.ColumnSpan="2" TextWrapping="Wrap"
+                               Margin="0,12,0,0" Foreground="#444"/>
+                    <TextBox x:Name="WslAgentOutputBox" Grid.Row="4" Grid.ColumnSpan="2" Margin="0,10,0,0"
+                             Height="150" IsReadOnly="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+                </Grid>
             </StackPanel>
 
             <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">

@@ -341,7 +341,8 @@ struct DeleteRemoteCtx
     WCHAR full[600];
     WCHAR parent[600];
     WCHAR name[MAX_PATH];
-    BOOL isFolder;                 // recursive delete when the target is a dir
+    BOOL isFolder;                 // 视图里是不是文件夹（决定要不要让 shell 下钻）
+    BOOL recursive;                // 交给服务侧的"递归删"开关：**链接必须为 FALSE**
     PIDLIST_ABSOLUTE notifyPidl;   // cloned, freed by the thread
     UINT_PTR seq;
 };
@@ -349,14 +350,14 @@ struct DeleteRemoteCtx
 static DWORD WINAPI DeleteRemoteThreadProc(LPVOID p)
 {
     DeleteRemoteCtx *c = static_cast<DeleteRemoteCtx *>(p);
-    ProbeLog(L"[XFER] async delete begin site='%s' full='%s' folder=%d seq=%u",
-             c->site, c->full, c->isFolder, (UINT)c->seq);
+    ProbeLog(L"[XFER] async delete begin site='%s' full='%s' folder=%d recursive=%d seq=%u",
+             c->site, c->full, c->isFolder, c->recursive, (UINT)c->seq);
 
     // This waits for the real remote deletion to complete inside the resident
     // service (which owns the provider session and shows the self progress
     // window). It runs on a worker thread, never on Explorer's UI thread.
     std::string bridgeReply;
-    if (FtpBridgeDelete(c->site, c->full, c->isFolder, bridgeReply))
+    if (FtpBridgeDelete(c->site, c->full, c->recursive, bridgeReply))
     {
         // Deletion truly finished on the server. Only now update the view —
         // never remove an entry from the list before its remote delete has
@@ -431,6 +432,15 @@ HRESULT DeleteRemoteShellItem(IShellItem *psiSource, PIDLIST_ABSOLUTE notifyPidl
 
     PathParent(full, parent, ARRAYSIZE(parent));
 
+    // PIDL 里没有"是不是链接"这一位（布局有 static_assert 哨兵，不能加字段），真值在
+    // 列表缓存的 fIsSymlink 里 —— 能看到并右键点击这一项，就说明这个目录的列表已经在
+    // 内存里，所以这里命中率高。缓存冷时探不到就交给服务侧那道守卫兜底。
+    BOOL isLink = FALSE;
+    {
+        FTPENTRY meta = {};
+        if (FtpCacheFindOne(site, parent, name, &meta)) isLink = meta.fIsSymlink ? TRUE : FALSE;
+    }
+
     DeleteRemoteCtx *c = new (std::nothrow) DeleteRemoteCtx{};
     if (!c) return E_OUTOFMEMORY;
     StringCchCopy(c->site, ARRAYSIZE(c->site), site);
@@ -438,12 +448,17 @@ HRESULT DeleteRemoteShellItem(IShellItem *psiSource, PIDLIST_ABSOLUTE notifyPidl
     StringCchCopy(c->parent, ARRAYSIZE(c->parent), parent);
     StringCchCopy(c->name, ARRAYSIZE(c->name), name);
     c->isFolder = isFolder;
+    // fIsFolder 为了让"指向目录的软链接"显示成文件夹而被跟随目标置位（C1 的行为要求），
+    // 它在删除链路上又恰好是"递归"开关 —— 于是删链接会走进目标里递归删，删掉的是用户的
+    // 数据，链接自己反而留下。链接一律只删它自己（unlink）。
+    c->recursive = (isFolder && !isLink) ? TRUE : FALSE;
+    ErfProbeLog(L"[DEL] 远程删除 site='%s' full='%s' folder=%d link=%d recursive=%d", site, full, isFolder, isLink, c->recursive);
     c->notifyPidl = notifyPidl ? ILCloneFull(notifyPidl) : NULL;
     static volatile UINT_PTR s_seq = 0;
     c->seq = ++s_seq;
 
-    ProbeLog(L"[XFER] Delete remote item queued (async) site='%s' full='%s' parent='%s' name='%s' folder=%d flags=0x%08X seq=%u",
-             site, full, parent, name, isFolder, flags, (UINT)c->seq);
+    ProbeLog(L"[XFER] Delete remote item queued (async) site='%s' full='%s' parent='%s' name='%s' folder=%d link=%d recursive=%d flags=0x%08X seq=%u",
+             site, full, parent, name, isFolder, isLink, c->recursive, flags, (UINT)c->seq);
 
     DllAddRef();   // 2026-09-20: pin the module until the delete worker returns
     HANDLE h = CreateThread(NULL, 0, DeleteRemoteThreadProc, c, 0, NULL);
@@ -1546,7 +1561,15 @@ static BOOL UploadEditedFile(EDITCTX *c, BOOL *remoteCreated)
     // 回写走常驻服务传输队列（进度/取消与其它传输统一）。
     WCHAR batchId[64]; MakeTransferBatchId(batchId, ARRAYSIZE(batchId));
     std::string putReply;
-    if (FtpBridgePut(c->site, c->remote, c->local, batchId, putReply) != FtpBridgeFetchState::Done) return FALSE;
+    FtpBridgeFetchState putState = FtpBridgePut(c->site, c->remote, c->local, batchId, putReply);
+    if (putState != FtpBridgeFetchState::Done)
+    {
+        // 这里以前直接 return FALSE，什么也不留 —— "改了没传上去"就是这么变成
+        // 一条查不到现场的报告的。回写失败的原文必须落盘。
+        ErfProbeLog(L"[EDIT] 回写失败 site='%s' remote='%s' local='%s' state=%d reply='%hs'",
+                 c->site, c->remote, c->local, (int)putState, putReply.c_str());
+        return FALSE;
+    }
     if (c->deferredCreate)
     {
         WCHAR parent[600] = {};
@@ -1567,15 +1590,19 @@ static DWORD WINAPI EditWatch(LPVOID p)
     EDITCTX *c=(EDITCTX*)p;
     ULONGLONG lastT = LocalWriteStamp(c->local);
     BOOL remoteCreated = FALSE;
+    BOOL keepLocal = FALSE;   // 回写没成功时**不能**删本地副本：那是用户唯一的一份修改
     ULONGLONG start=GetTickCount64();
+    ProbeLog(L"[EDIT] 监听开始 site='%s' remote='%s' local='%s' stamp=%llu", c->site, c->remote, c->local, lastT);
     while(GetTickCount64()-start < 30*60*1000){
         Sleep(3000);
         if(!PathFileExistsW(c->local)) break;   // editor deleted temp file / closed
         ULONGLONG nowT = LocalWriteStamp(c->local);
         if(nowT!=lastT && nowT!=0){
+            ProbeLog(L"[EDIT] 检测到本地改动 %llu -> %llu，准备回写 '%s'", lastT, nowT, c->local);
             // small settle delay, then upload
             Sleep(1200);
             if (UploadEditedFile(c, &remoteCreated)) lastT = LocalWriteStamp(c->local);
+            else keepLocal = TRUE;
         }
     }
     // Catch a save immediately before the editor/watch loop ended.  Unlike the
@@ -1584,9 +1611,25 @@ static DWORD WINAPI EditWatch(LPVOID p)
     if (PathFileExistsW(c->local))
     {
         ULONGLONG finalT = LocalWriteStamp(c->local);
-        if (finalT != 0 && finalT != lastT) UploadEditedFile(c, &remoteCreated);
+        if (finalT != 0 && finalT != lastT)
+        {
+            ProbeLog(L"[EDIT] 监听结束时仍有一次未回写的改动 %llu -> %llu", lastT, finalT);
+            if (!UploadEditedFile(c, &remoteCreated)) keepLocal = TRUE;
+        }
     }
-    DeleteFileW(c->local);
+    if (keepLocal)
+    {
+        // 静默删掉临时副本 = 把用户唯一的修改一起删了。留下文件并把路径说清楚。
+        WCHAR body[1200] = {};
+        StringCchPrintfW(body, ARRAYSIZE(body),
+            ExplorerText(L"edit.writeback_failed_keep",
+                         L"改动没有传回服务器，本地副本已保留：\n%s\n\n远程目标：%s:%s",
+                         L"The changes could not be uploaded. The local copy was kept:\n%s\n\nRemote target: %s:%s"),
+            c->local, c->site, c->remote);
+        ProbeLog(L"[EDIT] 回写未成功，保留本地副本 site='%s' remote='%s' local='%s'", c->site, c->remote, c->local);
+        ErfMessageBoxW(NULL, body, ExplorerText(L"dialog.remote", L"远程操作", L"Remote"), MB_OK | MB_ICONWARNING);
+    }
+    else DeleteFileW(c->local);
     if (c->notify) ILFree(c->notify);
     CoTaskMemFree(c);   // allocated via CoTaskMemAlloc
     DllRelease();
@@ -3592,6 +3635,7 @@ public:
         // through this canonical verb.  Its public, pasteable ERF equivalent
         // is exactly the existing "Copy full path" operation.
         else if(0==StrCmpIW(verb,L"copyaspath")) id=MENU_COPY_FULL;
+        else if(0==StrCmpIW(verb,L"copy_unc_path")) id=MENU_COPY_UNC;
         else { ProbeLog(L"[CMD] verb '%s' not mapped",verb); return S_OK; }
     }
     SELDATA sel; if(!CollectSelection(data,&sel))return E_FAIL;
@@ -3609,9 +3653,12 @@ public:
         { std::wstring t; for(int k=0;k<sel.count;k++){ if(k)t+=L"\r\n"; WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full)); t+=full; } CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
     case MENU_COPY_UNC:
         { std::wstring t; for(int k=0;k<sel.count;k++){
-            WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full));
-            WCHAR unc[900];
-            if (ErfWslUncPath(sel.site, full, unc, ARRAYSIZE(unc))) { if(!t.empty()) t+=L"\r\n"; t+=unc; } }
+            WCHAR full[700] = {}; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full));
+            WCHAR unc[900] = {};
+            BOOL ok = ErfWslUncPath(sel.site, full, unc, ARRAYSIZE(unc));
+            ProbeLog(L"[UNC] 复制到剪贴板 site='%s' folder='%s' name='%s' full='%s' 构造 UNC=%d -> '%s'",
+                     sel.site, sel.folder, sel.names[k], full, ok, unc);
+            if (ok) { if(!t.empty()) t+=L"\r\n"; t+=unc; } }
           if (!t.empty()) CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
     case MENU_COPY_FULL:
         { std::wstring t; for(int k=0;k<sel.count;k++){ if(k)t+=L"\r\n"; WCHAR full[700]; JoinPath(sel.folder,sel.names[k],full,ARRAYSIZE(full)); t+=L"erf:"; t+=sel.site; t+=L":"; t+=full; } CopyTextToClipboard(ci->hwnd,t.c_str()); break; }
@@ -3677,6 +3724,9 @@ public:
       case MENU_RCOPY:v=L"remote_copy";break;case MENU_RMOVE:v=L"remote_move";break;case MENU_RENAME:v=L"rename";break;
       case MENU_DELETE:v=L"delete";break;case MENU_PROPERTIES:v=L"properties";break;
       case MENU_TERMINAL:v=L"openterminal";break;
+      // F6：这里缺项时 shell 拿到的是空动词，InvokeCommand 落到 id=99 的
+      // 「字符串动词」分支再没人映射 → 点了没反应。两个方向都要登记。
+      case MENU_COPY_UNC:v=L"copy_unc_path";break;
       default:return E_NOTIMPL;}
     // Probe (2026-09-12): the shell asks which canonical verbs we support
     // before wiring up command-bar buttons / context items. Logging the query

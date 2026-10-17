@@ -489,9 +489,21 @@ public sealed class WslFileSystem : IRemoteFileSystem
         string p = path ?? "/";
         // 防御深度：服务侧已拒绝删站点根，这里再挡一道（rm -rf 对 "/" 是灾难）。
         if (p.Length <= 1) throw new InvalidOperationException("拒绝删除 WSL 站点根目录");
-        // rm 而不是 9P：一条调用覆盖 文件/目录/symlink/已不存在 四种情况（rm -f 对缺失
-        // 目标静默成功 = 幂等），且 **rm -r 不跟随符号链接** —— 9P 的 Directory.Delete
-        // 对 symlink-to-dir 的行为不可信，不能赌。
+        // **先问"这是不是符号链接本身"**：是就只 `rm -f`，绝不带 -r。
+        // 理由：`rm -r` 本身不跟随链接，但只要调用方把路径写成 `link/`（带尾斜杠），
+        // `rm -rf link/` 就会**跟随进去把目标目录的内容删光**，而链接本身删不掉、原地留下 ——
+        // 正是 2026-10-15 用户实测到的现象（"删软链接反而删了目标，链接还在"）。
+        // 不能依赖"上游一定不带斜杠"：这里按文件的真实类型定死，才是唯一可靠的闸门。
+        var (lcode, _, _) = RunWsl(new[] { "test", "-L", p });
+        if (lcode == 0)
+        {
+            var (scold, _, sstderr) = RunWsl(new[] { "rm", "-f", "--", p });
+            if (scold != 0) throw new IOException($"删除软链接失败（exit {scold}）: {sstderr.Trim()}");
+            Utils.ShellLog.Write($"WSL deleted symlink（只删链接，不跟随）: {p}");
+            return;
+        }
+        // rm 而不是 9P：一条调用覆盖 文件/目录/已不存在 三种情况（rm -f 对缺失
+        // 目标静默成功 = 幂等）。链接已在上面分支处理掉，这里不会再碰到跟随问题。
         var (code, _, stderr) = RunWsl(new[] { "rm", "-rf", "--", p });
         if (code != 0) throw new IOException($"删除失败（exit {code}）: {stderr.Trim()}");
         Utils.ShellLog.Write($"WSL deleted: {p}");

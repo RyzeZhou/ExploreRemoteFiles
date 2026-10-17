@@ -1,3 +1,4 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -142,6 +143,14 @@ public partial class AppSettingsWindow : Window
         WslStatusLabel.Text = Ui.IsEnglish ? "This machine" : "本机情况";
         WslProbeButton.Content = Ui.IsEnglish ? "Detect WSL distros" : "探测本机发行版";
         WslStatusText.Text = Ui.IsEnglish ? "Press the button to detect." : "点下面的按钮探测。";
+        WslAgentHeader.Text = Ui.IsEnglish ? "erf-agent (metadata acceleration service)" : "erf-agent（WSL 加速服务）";
+        WslDistroLabel.Text = Ui.IsEnglish ? "Distro" : "发行版";
+        WslBindLabel.Text = Ui.IsEnglish ? "Listen address" : "监听地址";
+        WslCheckButton.Content = Ui.IsEnglish ? "Check state" : "检测状态";
+        WslInstallButton.Content = Ui.IsEnglish ? "Inject / reinstall agent" : "注入 / 重装 agent";
+        WslAgentStateText.Text = Ui.IsEnglish
+            ? "Three separate facts: binary present in the distro · Windows-side token configured · actually reachable. Any one missing means no acceleration, but the fix differs."
+            : "分开看三件事：发行版内有没有那个二进制 · Windows 侧有没有配好令牌 · 现在连不连得通。缺任何一个都是「没有加速」，但处置方法完全不同。";
 
         ExplorerLanguageLabel.Text = Ui.T("ExplorerLanguage"); ServiceLanguageLabel.Text = Ui.T("ServiceLanguage");
         DefaultViewLabel.Text = Ui.IsEnglish ? "Default view" : "默认视图";
@@ -190,6 +199,8 @@ public partial class AppSettingsWindow : Window
             : "后台静默重验最近打开的目录（无变化只续期）";
         MruIntervalLabel.Text = Ui.IsEnglish ? "Revalidate interval (seconds)" : "重验间隔（秒）";
         MruMaxLabel.Text = Ui.IsEnglish ? "Max tracked folders" : "最多跟踪目录数";
+        ClearDirCacheButton.Content = Ui.IsEnglish ? "Delete all caches" : "删除全部缓存";
+        DeleteLogsButton.Content = Ui.IsEnglish ? "Delete logs" : "删除日志";
         CachesHintText.Text = Ui.T("CacheDirectoryHint")
             + (Ui.IsEnglish
                 ? "\n\nCache durations take effect within ~30 seconds; reopening Explorer is not required."
@@ -228,6 +239,139 @@ public partial class AppSettingsWindow : Window
         SaveButton.Content = Ui.T("Save"); CancelButton.Content = Ui.T("Cancel");
     }
 
+    // ── erf-agent：检测与注入（三件事分开看：装没装 / 配没配 / 活没活）────────
+    private static string YesNo(bool b) => b ? (Ui.IsEnglish ? "yes" : "是") : (Ui.IsEnglish ? "no" : "否");
+
+    private static string AgentScriptDir()
+    {
+        // 装完后：{app}\client\RemoteFsClient.exe 与 {app}\wsl-agent 同级；
+        // 开发时：仓库根的 src-agent（从 bin/Debug/net8.0-windows 往上数）。
+        try
+        {
+            var side = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "wsl-agent"));
+            if (System.IO.File.Exists(System.IO.Path.Combine(side, "install-agent.ps1"))) return side;
+        }
+        catch { }
+        try
+        {
+            var dev = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src-agent"));
+            if (System.IO.File.Exists(System.IO.Path.Combine(dev, "install-agent.ps1"))) return dev;
+        }
+        catch { }
+        return "";
+    }
+
+    private void LoadWslDistros()
+    {
+        if (WslDistroBox.Items.Count > 0) return;
+        foreach (var d in ExplorerRemoteFs.Providers.WslAgentClient.ListDistros())
+            WslDistroBox.Items.Add(new ComboBoxItem { Content = d, Tag = d });
+        if (WslDistroBox.Items.Count == 0)
+            WslDistroBox.Items.Add(new ComboBoxItem
+            {
+                Content = Ui.IsEnglish ? "(no WSL distro found)" : "（未发现 WSL 发行版）",
+                Tag = null
+            });
+        WslDistroBox.SelectedIndex = 0;
+        if (WslBindBox.SelectedIndex < 0) WslBindBox.SelectedIndex = 0;
+    }
+
+    private string? SelectedDistro() => (WslDistroBox.SelectedItem as ComboBoxItem)?.Tag as string;
+
+    private async void OnWslAgentCheck(object sender, RoutedEventArgs e)
+    {
+        LoadWslDistros();
+        var distro = SelectedDistro();
+        if (string.IsNullOrEmpty(distro))
+        {
+            WslAgentStateText.Text = Ui.IsEnglish ? "No distro selected." : "没有可选的发行版。";
+            return;
+        }
+        WslCheckButton.IsEnabled = false;
+        WslAgentStateText.Text = Ui.IsEnglish ? "Checking…" : "检测中…";
+        try
+        {
+            var st = await System.Threading.Tasks.Task.Run(
+                () => ExplorerRemoteFs.Providers.WslAgentClient.Query(distro));
+            WslAgentStateText.Text = string.Format(Ui.IsEnglish
+                    ? "{0}: in-distro binary={1} · Windows token={2} (bind={3}) · alive={4} · {5}"
+                    : "{0}：发行版内已装={1} · Windows 侧已配置={2}（bind={3}）· 存活={4} · {5}",
+                st.Distro, YesNo(st.InstalledInDistro), YesNo(st.TokenConfigured), st.Bind, YesNo(st.Alive),
+                string.IsNullOrEmpty(st.Detail) ? (Ui.IsEnglish ? "ok" : "一切正常") : st.Detail);
+        }
+        catch (Exception ex) { WslAgentStateText.Text = ex.Message; }
+        finally { WslCheckButton.IsEnabled = true; }
+    }
+
+    private static (int code, string output) RunAgentScript(string script, string distro, string bind)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-ExecutionPolicy"); psi.ArgumentList.Add("Bypass");
+        psi.ArgumentList.Add("-File"); psi.ArgumentList.Add(script);
+        psi.ArgumentList.Add("-Distro"); psi.ArgumentList.Add(distro);
+        psi.ArgumentList.Add("-Bind"); psi.ArgumentList.Add(bind);
+        // 显式把脚本自己所在的目录传过去：$PSScriptRoot 在"从别的目录用 -File 调用"时是空的，
+        // 那样脚本里 Join-Path $SourceDir 会拿到空串，报一句看不出根因的
+        // 「无法将参数绑定到参数"Path"」（2026-10-15 主机实测）。
+        psi.ArgumentList.Add("-SourceDir");
+        psi.ArgumentList.Add(System.IO.Path.GetDirectoryName(script) ?? "");
+        using var p = System.Diagnostics.Process.Start(psi);
+        if (p is null) return (-1, "无法启动 powershell.exe");
+        // 两个流都要异步读干：先读干一个再等退出，输出一大就会互相堵死。
+        string so = p.StandardOutput.ReadToEnd();
+        string se = p.StandardError.ReadToEnd();
+        if (!p.WaitForExit(600000)) { try { p.Kill(); } catch { } return (-2, "脚本超过 10 分钟未完成，已终止。"); }
+        return (p.ExitCode, (so + (se.Length > 0 ? "\n[stderr]\n" + se : "")).Trim());
+    }
+
+    private async void OnWslAgentInstall(object sender, RoutedEventArgs e)
+    {
+        LoadWslDistros();
+        var distro = SelectedDistro();
+        var bind = (WslBindBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "loopback";
+        WslAgentOutputBox.Text = "";
+        if (string.IsNullOrEmpty(distro))
+        {
+            WslAgentStateText.Text = Ui.IsEnglish ? "No distro selected." : "没有可选的发行版。";
+            return;
+        }
+        string dir = AgentScriptDir();
+        string script = System.IO.Path.Combine(dir, "install-agent.ps1");
+        if (dir.Length == 0 || !System.IO.File.Exists(script))
+        {
+            WslAgentOutputBox.Text = Ui.IsEnglish
+                ? "install-agent.ps1 was not found next to the app (under <install dir>\\wsl-agent)."
+                : "找不到随包的 wsl-agent\\install-agent.ps1 —— 说明这个安装包没带上 agent 产物。";
+            return;
+        }
+        var ask = MessageBox.Show(this,
+            Ui.IsEnglish
+                ? $"Inject erf-agent into '{distro}' as root (bind={bind}).\n\nThis writes /opt/erf and adds a boot command to the distro's /etc/wsl.conf (a persistent change; it needs gcc inside the distro).\n\nContinue?"
+                : $"将以 root 向「{distro}」注入 erf-agent（bind={bind}）。\n\n这会写入 /opt/erf，并在该发行版的 /etc/wsl.conf 里加一条开机启动命令（**持久改动**；还需要发行版内有 gcc）。\n\n继续吗？",
+            Ui.T("ApplicationSettingsTitle"),
+            MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (ask != MessageBoxResult.Yes) return;
+
+        WslInstallButton.IsEnabled = false;
+        WslAgentStateText.Text = Ui.IsEnglish ? "Installing…" : "注入中…";
+        try
+        {
+            var (code, output) = await System.Threading.Tasks.Task.Run(
+                () => RunAgentScript(script, distro, bind));
+            WslAgentOutputBox.Text = $"exit={code}\n{output}";
+            WslAgentStateText.Text = code == 0
+                ? (Ui.IsEnglish ? "Script finished (exit 0). Re-check the state below." : "脚本执行完成（exit 0）。下面重新检测一次状态。")
+                : string.Format(Ui.IsEnglish ? "Script failed (exit {0}) — see the output above." : "脚本失败（exit {0}），见上方输出。", code);
+        }
+        catch (Exception ex) { WslAgentOutputBox.Text = ex.ToString(); }
+        finally { WslInstallButton.IsEnabled = true; }
+    }
+
     private void OnNavChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SectionGeneral is null) return;   // XAML 还没加载完
@@ -264,6 +408,74 @@ public partial class AppSettingsWindow : Window
         };
         if (dlg.ShowDialog(this) == true) EditorPathBox.Text = dlg.FileName;
     }
+
+    /// <summary>删除全部缓存：目录列表（常驻服务内存 + 磁盘快照）+ 元数据缓存 + 文件缓存。
+    /// 这是"某个目录从此固定成只有名称列 / 视图被钉住"唯一的自救入口，之前只能改注册表。
+    /// 被别的进程占用的文件不硬来：如实报数量并说明，让用户知道要重启什么。</summary>
+    private void OnClearDirCache(object sender, RoutedEventArgs e)
+    {
+        var lines = new List<string>();
+        string? reply;
+        try
+        {
+            using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", RemoteBridgeService.PipeName,
+                System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.None);
+            pipe.Connect(1500);
+            using var writer = new System.IO.StreamWriter(pipe, new System.Text.UTF8Encoding(false), 4096, leaveOpen: true)
+            { AutoFlush = true };
+            using var reader = new System.IO.StreamReader(pipe, new System.Text.UTF8Encoding(false), false, 4096, leaveOpen: true);
+            writer.WriteLine("CACHE-CLEAR");
+            writer.WriteLine("*");
+            reply = reader.ReadLine();
+        }
+        catch (Exception ex) { reply = "FAIL: " + ex.Message; }
+        bool listingOk = reply is not null && reply.StartsWith("OK", StringComparison.Ordinal);
+        lines.Add((Ui.IsEnglish ? "Directory listing cache: " : "目录列表缓存：") +
+                  (listingOk ? reply : (Ui.IsEnglish ? "failed - " : "失败 -") + reply));
+
+        lines.Add(ClearFolder(FileCachePathBox.Text, Ui.IsEnglish ? "File cache" : "文件缓存"));
+        lines.Add(ClearFolder(MetadataCachePathBox.Text, Ui.IsEnglish ? "Metadata cache" : "元数据缓存"));
+
+        ShowResult(Ui.IsEnglish ? "Caches deleted" : "删除缓存", string.Join("\n", lines));
+    }
+
+    private void OnDeleteLogs(object sender, RoutedEventArgs e)
+    {
+        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ExplorerRemoteFs", "logs");
+        ShowResult(Ui.IsEnglish ? "Logs deleted" : "删除日志", ClearFolder(dir, Ui.IsEnglish ? "Logs" : "日志"));
+    }
+
+    /// <summary>删掉目录里的文件（不删目录本身）。打不开的（被句柄占住）计数并报出名字，
+    /// 不静默跳过 —— "缓存被锁、删不掉"这件事本身就是用户报的问题。</summary>
+    private string ClearFolder(string? path, string label)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            return label + ": " + (Ui.IsEnglish ? "no such directory" : "目录不存在");
+        int ok = 0;
+        var locked = new List<string>();
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            {
+                try { File.Delete(file); ok++; }
+                catch (IOException) { locked.Add(Path.GetFileName(file)); }
+                catch (UnauthorizedAccessException) { locked.Add(Path.GetFileName(file)); }
+            }
+        }
+        catch (Exception ex) { return label + ": " + (Ui.IsEnglish ? "failed - " : "失败 -") + ex.Message; }
+        var tail = locked.Count == 0 ? string.Empty
+            : (Ui.IsEnglish ? " ; locked: " : "；被占用：") + string.Join(", ", locked.Take(4))
+              + (locked.Count > 4 ? " +" + (locked.Count - 4) : string.Empty);
+        return label + ": " + (Ui.IsEnglish ? "deleted " : "已删 ") + ok
+            + (Ui.IsEnglish ? " files" : " 个文件")
+            + (locked.Count == 0 ? string.Empty : (Ui.IsEnglish ? ", locked " : "，被占用 ") + locked.Count)
+            + tail;
+    }
+
+    private void ShowResult(string title, string body) =>
+        System.Windows.MessageBox.Show(this, body, title,
+            System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
 
     private void BrowseFolder(System.Windows.Controls.TextBox target, string description)
     {

@@ -36,6 +36,9 @@ switch (argv[0].ToLowerInvariant())
     case "pipe":
         CmdPipe(argv);
         break;
+    case "stat":
+        CmdStat(argv);
+        break;
     case "delete":
         CmdDelete(argv);
         break;
@@ -89,6 +92,7 @@ static void PrintUsage()
           test <name>           Connection test
           show                  Show configured connections
           pipe <name> <path>    Pipe-format listing (tab-separated, for C++ bridge)
+          stat <name> <path>    Pipe-format ITEM line for ONE path (no parent listing)
           delete <name> <path>  Delete remote file/dir
           rename <name> <old> <new>  Rename/move remote item
           mkdir <name> <path>   Create remote directory
@@ -198,19 +202,39 @@ static void CmdPipe(string[] args)
     {
         var fs = ProviderFactory.Get(conn);
         foreach (var e in fs.List(path))
-        {
-            var mode = e.ModeDisplay ?? (e.IsDirectory ? "drwxr-xr-x" : "-rw-r--r--");
-            var mtime = e.LastWriteTime.HasValue
-                ? new DateTimeOffset(e.LastWriteTime.Value.ToUniversalTime()).ToUnixTimeSeconds().ToString()
-                : "0";
-            Console.WriteLine($"ITEM\t{mode}\t{mtime}\t{e.Size}\t{e.OwnerDisplay}\t{e.GroupDisplay}\t{(e.IsDirectory ? 1 : 0)}\t{(e.IsSymlink ? 1 : 0)}\t{path}\t{e.Name}\t{e.Uid}\t{e.Gid}\t{e.ServerUtcOffsetMinutes?.ToString() ?? "-1"}");
-        }
+            Console.Write(BridgeFormat.ItemLine(e, path));
     }
     catch (Exception ex)
     {
         Console.Error.WriteLine($"FAIL: {ex.Message}");
         Console.Error.WriteLine($"DETAIL: {ex.GetType().FullName}");
         Console.Error.WriteLine($"INNER: {ex.InnerException?.GetType().FullName}: {ex.InnerException?.Message}");
+        ProviderFactory.Invalidate(conn.Name);
+        Environment.Exit(2);
+    }
+}
+
+// stat：只问一个路径自己，不列它的父目录 —— 父目录可以"可穿越不可列"（/mnt/sdb1 这类 711），
+// 逐段列祖先会在第一个这样的祖先上失败，而目标本身完全可访问（常驻桥接的 STAT 同源同格式）。
+// 不存在 → 不输出任何行、退出 0（"没有"不是错误）；连不上 → FAIL + 退出 2，与 pipe 一致。
+static void CmdStat(string[] args)
+{
+    if (args.Length < 3) { PrintUsage(); return; }
+    var conn = Find(args[1]);
+    var trimmed = args[2].TrimEnd('/');
+    try
+    {
+        var fs = ProviderFactory.Get(conn);
+        var e = fs.Stat(args[2]);
+        if (e is not null)
+        {
+            int slash = trimmed.LastIndexOf('/');
+            Console.Write(BridgeFormat.ItemLine(e, slash > 0 ? trimmed[..slash] : "/"));
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"FAIL: {ex.Message}");
         ProviderFactory.Invalidate(conn.Name);
         Environment.Exit(2);
     }

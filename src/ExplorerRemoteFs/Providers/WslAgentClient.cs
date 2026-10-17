@@ -223,6 +223,82 @@ public sealed class WslAgentClient
 
     // ── 连接与协议 ─────────────────────────────────────────────────────────
 
+    /// <summary>agent 的三项独立事实 —— 装没装（发行版内文件在不在）、配没配（Windows 侧令牌）、
+    /// 活没活（TCP 探活）。三者任缺其一都表现为"没加速"，但**处置方法完全不同**，
+    /// 所以必须分开报，不能合成一句"agent 不可用"。</summary>
+    public sealed record AgentStatus(string Distro, bool TokenConfigured, string Bind,
+                                     bool InstalledInDistro, bool Alive, string Detail);
+
+    /// <summary>查一个发行版的 agent 状态。全部走一次性子进程/短连接，不改变任何状态。</summary>
+    public static AgentStatus Query(string distro, int port = DefaultPort)
+    {
+        bool token = false;
+        string bind = "loopback";
+        try
+        {
+            token = File.Exists(TokenPath(distro));
+            string bp = TokenPath(distro) + ".bind";
+            if (File.Exists(bp)) bind = File.ReadAllText(bp).Trim();
+            if (string.IsNullOrEmpty(bind)) bind = "loopback（未记录，按缺省）";
+        }
+        catch { }
+
+        bool inDistro = false;
+        string detail = "";
+        try
+        {
+            var psi = new ProcessStartInfo("wsl.exe")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            psi.ArgumentList.Add("-d"); psi.ArgumentList.Add(distro);
+            psi.ArgumentList.Add("-u"); psi.ArgumentList.Add("root");
+            psi.ArgumentList.Add("test"); psi.ArgumentList.Add("-e"); psi.ArgumentList.Add("/opt/erf/erf-agent");
+            using var p = Process.Start(psi);
+            if (p is not null)
+            {
+                if (!p.WaitForExit(8000)) detail = "探测 /opt/erf/erf-agent 超时";
+                else
+                {
+                    inDistro = p.ExitCode == 0;
+                    if (!inDistro) detail = "发行版内没有 /opt/erf/erf-agent（未注入或注入失败）";
+                }
+            }
+        }
+        catch (Exception ex) { detail = "wsl.exe 调用失败：" + ex.Message; }
+
+        var cli = new WslAgentClient(distro, port);
+        bool alive = cli.Probe();
+        if (!alive)
+            detail = string.IsNullOrEmpty(detail) ? ("未存活：" + (cli.LastProbeError ?? "原因未知"))
+                                                  : (detail + "；未存活：" + (cli.LastProbeError ?? "原因未知"));
+        return new AgentStatus(distro, token, bind, inDistro, alive, detail);
+    }
+
+    /// <summary>列出本机 WSL 发行版名（设置页用）。拿不到就返回空表，不抛。</summary>
+    public static IReadOnlyList<string> ListDistros()
+    {
+        var list = new List<string>();
+        try
+        {
+            var psi = new ProcessStartInfo("wsl.exe", "-l -q")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            using var p = Process.Start(psi);
+            if (p is null || !p.WaitForExit(8000)) return list;
+            var ms = new MemoryStream();
+            p.StandardOutput.BaseStream.CopyTo(ms);
+            var bytes = ms.ToArray();
+            // wsl.exe 管理类命令是 UTF-16LE、执行类是 UTF-8：按字节判，别一刀切。
+            bool utf16 = bytes.Length > 3 && bytes[1] == 0 && bytes[3] == 0;
+            string text = (utf16 ? Encoding.Unicode : Encoding.UTF8).GetString(bytes).Replace("\0", "");
+            foreach (var line in text.Split('\n'))
+            {
+                var name = line.Trim('\r', ' ', '\t');
+                if (name.Length > 0) list.Add(name);
+            }
+        }
+        catch { }
+        return list;
+    }
+
     private TcpClient Connect(TimeSpan timeout, int port)
     {
         // 两个目标都试，顺序有讲究：

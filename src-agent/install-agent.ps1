@@ -15,6 +15,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# $SourceDir 的默认值是 $PSScriptRoot，但**从别的目录用 -File 调本脚本时它是空的**
+# （安装器的 [Run]、设置页里的「注入 agent」按钮都属于这种调用）。空串往下传到
+# `Join-Path $SourceDir 'erf-agent.c'` 会报一句完全看不出根因的话：
+#   无法将参数绑定到参数"Path"，因为该参数为空字符串
+# —— 2026-10-15 主机实测就是这条。所以这里自己兜底，兜不住就明确说缺什么。
+if (-not $SourceDir) {
+    try { $SourceDir = Split-Path -Parent $PSCommandPath } catch { }
+}
+if (-not $SourceDir -and $AgentPath -eq "") {
+    throw "不知道 agent 源码/二进制在哪：请显式传 -SourceDir <目录> 或 -AgentPath <预编译二进制>（$PSCommandPath）"
+}
+
 # ── 工具：字节安全地把 base64 文本喂给发行版内命令 ──────────────────────────
 # PowerShell 管道对纯 ASCII 的 base64 是安全的（PS 5.1 $OutputEncoding=ASCII）；
 # 发行版内先 tr -d '\r' 再 base64 -d，杜绝 CRLF 污染。

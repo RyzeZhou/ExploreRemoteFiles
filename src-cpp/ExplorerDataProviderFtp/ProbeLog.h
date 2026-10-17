@@ -53,8 +53,7 @@ inline const wchar_t *ProbeLogPath()
     return s_path;
 }
 
-inline void ProbeLog(const wchar_t *fmt, ...)
-{
+inline void ProbeLog(const wchar_t *fmt, ...){
     static FILE *s_f = NULL;
     static CRITICAL_SECTION s_lock = {};
     static bool s_init = false;
@@ -98,4 +97,62 @@ inline void ProbeLog(const wchar_t *fmt, ...)
         }
     }
     LeaveCriticalSection(&s_lock);
+}
+
+// ── 取证日志（2026-10-17 新增，与主日志分开）───────────────────────────────
+// %LOCALAPPDATA%\ExplorerRemoteFs\logs\erf-probe-YYYYMMDD.log
+//
+// 为什么要单独一份：
+//   1) 主日志超过 4MB 就从头覆盖。用户"多用几天再回看"的那次现场，会被后面正常的
+//      浏览冲掉 —— 取证日志必须按天分文件、不截断，才能事后对得上。
+//   2) 主日志里 [SAMPLE]/[NAME]/[ATTR] 是高频噪声，找一行 [VIEW] 要翻几万行。
+// 约定：这里只放**低频、每条都有诊断价值**的行（一次导航 / 一次改动 / 一次回写）。
+// 因此可以每次写入 open→write→close：文件随时能被设置里的「删除日志」删掉，
+// 不会像主日志那样被长期句柄占住（那正是"缓存文件被锁、删不掉"的同一种难受）。
+inline const wchar_t *ErfProbeLogPath()
+{
+    static wchar_t s_path[MAX_PATH] = {};
+    if (s_path[0]) return s_path;
+
+    wchar_t dir[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, dir)))
+    {
+        DWORD n = GetTempPathW(MAX_PATH, dir);
+        if (n == 0 || n >= MAX_PATH - 64) return s_path;
+    }
+    StringCchCatW(dir, MAX_PATH, L"\\ExplorerRemoteFs\\logs");
+    CreateDirectoryW(dir, NULL);
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    WCHAR name[64];
+    StringCchPrintfW(name, ARRAYSIZE(name), L"\\erf-probe-%04d%02d%02d.log", st.wYear, st.wMonth, st.wDay);
+    StringCchCatW(dir, MAX_PATH, name);
+    StringCchCopyW(s_path, MAX_PATH, dir);
+    return s_path;
+}
+
+inline void ErfProbeLog(const wchar_t *fmt, ...)
+{
+    const wchar_t *path = ErfProbeLogPath();
+    if (!path[0]) return;
+
+    FILE *f = _wfsopen(path, L"a, ccs=UTF-8", _SH_DENYNO);
+    if (!f) return;
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    BOOL fresh = (_ftelli64(f) == 0);
+    if (fresh)
+    {
+        // 文件头写清是哪一次构建产出的：将来"用户跑的到底是哪版"不用再靠哈希对。
+        fwprintf(f, L"# ERF 取证日志  build=%hs %hs  pid=%lu\n",
+                 __DATE__, __TIME__, GetCurrentProcessId());
+    }
+    fwprintf(f, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list args;
+    va_start(args, fmt);
+    vfwprintf(f, fmt, args);
+    va_end(args);
+    fwprintf(f, L"\n");
+    fclose(f);
 }

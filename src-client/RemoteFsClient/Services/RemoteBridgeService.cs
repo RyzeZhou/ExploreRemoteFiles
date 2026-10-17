@@ -190,6 +190,23 @@ public sealed class RemoteBridgeService : IDisposable
             return;
         }
 
+        // STAT：只问"这一个路径现在是什么"，不列它的父目录。
+        // 直达深层路径时必需：父目录可以是"可穿越、不可列"的（/mnt/sdb1 这类 711），
+        // 逐段 LIST 祖先会在第一个这样的祖先上失败（用户看到的 Permission Denied 就是这么
+        // 来的），而目标本身完全可访问。WinSCP 的做法是直接 stat 全路径，不碰祖先的列表。
+        if (string.Equals(operation, "STAT", StringComparison.Ordinal))
+        {
+            string? statSite = await reader.ReadLineAsync(token);
+            string? statPath = await reader.ReadLineAsync(token);
+            if (string.IsNullOrWhiteSpace(statSite) || string.IsNullOrWhiteSpace(statPath))
+            {
+                await writer.WriteLineAsync("FAIL: invalid stat request");
+                return;
+            }
+            await writer.WriteAsync(await BuildStatAsync(statSite, statPath));
+            return;
+        }
+
         // DELETE is deliberately synchronous at this boundary: IFileOperation
         // must not be told an item is deleted until the remote service has
         // actually completed (or failed) the mutation.  The work itself runs
@@ -538,24 +555,57 @@ public sealed class RemoteBridgeService : IDisposable
 
     private void ClearListingCache(string? siteName)
     {
+        int memory;
         lock (_listingCacheGate)
         {
             if (string.IsNullOrWhiteSpace(siteName) || siteName == "*")
             {
+                memory = _listingCache.Count;
                 _listingCache.Clear();
-                return;
             }
-            // 键不再折叠大小写：清除也按"已解析的规范站点名"算前缀。
-            string canonical = siteName;
+            else
+            {
+                // 键不再折叠大小写：清除也按"已解析的规范站点名"算前缀。
+                string canonical = siteName;
+                try
+                {
+                    if (FindConnection(siteName, out var resolved) is not null || !string.IsNullOrEmpty(resolved))
+                        canonical = resolved;
+                }
+                catch { /* 解析失败就用原样前缀，清不到也不致命 */ }
+                var prefix = canonical + "\0";
+                var doomed = _listingCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                foreach (var key in doomed) _listingCache.Remove(key);
+                memory = doomed.Length;
+            }
+        }
+        // 磁盘快照的清除放在锁外：sqlite 带 4 秒 busy 超时，占着缓存锁做 I/O 会把
+        // 同时进来的 LIST 一起堵死。
+        // 只有"全清"（设置里那个「清空目录缓存」按钮）才动磁盘：单站点/单目录的失效
+        // 是远程操作后的正常回收，不该顺手删掉别人的热快照。
+        if (string.IsNullOrWhiteSpace(siteName) || siteName == "*")
+        {
+            int disk = 0;
             try
             {
-                if (FindConnection(siteName, out var resolved) is not null || !string.IsNullOrEmpty(resolved))
-                    canonical = resolved;
+                using var db = OpenCacheDb();
+                if (db is not null)
+                {
+                    using var del = db.CreateCommand();
+                    del.CommandText = "DELETE FROM bridge_listings";
+                    disk += del.ExecuteNonQuery();
+                    try
+                    {
+                        // dir_cache 是 DLL 写的表，服务这边不一定已经存在。
+                        using var delDir = db.CreateCommand();
+                        delDir.CommandText = "DELETE FROM dir_cache";
+                        disk += delDir.ExecuteNonQuery();
+                    }
+                    catch { }
+                }
             }
-            catch { /* 解析失败就用原样前缀，清不到也不致命 */ }
-            var prefix = canonical + "\0";
-            foreach (var key in _listingCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
-                _listingCache.Remove(key);
+            catch (Exception ex) { Log($"清空磁盘目录缓存失败: {ex.Message}"); }
+            Log($"目录缓存已清空 memory={memory} disk={disk}");
         }
     }
 
@@ -1335,6 +1385,20 @@ public sealed class RemoteBridgeService : IDisposable
     {
         cancellation.ThrowIfCancellationRequested();
         scanning(directory);
+        // **入口先自查："要删的这个东西本身是不是软链接"。是就只删链接，绝不列它的内容。**
+        // 为什么必须在这里判：链接指向目录时，列表把它标成了"文件夹"（那是为了双击能进去、
+        // 图标与本地一致），于是删除按"文件夹"走递归；而 fs.List(链接路径) 会**跟随到目标**，
+        // 把目标目录的内容当成这个项的子项一个个删掉 —— 目标被清空，链接反而留在原地。
+        // 2026-10-15 用户在**普通 SFTP 站点**实测到的正是这个，根因是把目录性改成"跟随目标"
+        // 时漏了这条：目录性可以跟随，**递归删除的依据绝不能跟随**。
+        // 扩展侧的 PIDL 不带"是不是链接"这个信息（只有 fIsFolder），所以由持有真实列表的
+        // 服务侧自己回查一次父目录；代价是每次递归删除多一趟父目录列表。
+        if (IsSymlinkLeaf(fs, directory))
+        {
+            Log($"delete 目标是软链接，按叶子删（不跟随）: {directory}");
+            plan.Add(new DeletePlanItem(directory, false));
+            return;
+        }
         foreach (var entry in fs.List(directory))
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1344,6 +1408,25 @@ public sealed class RemoteBridgeService : IDisposable
                 plan.Add(new DeletePlanItem(entry.Path, false));
         }
         plan.Add(new DeletePlanItem(directory, true));
+    }
+
+    /// <summary>这个路径本身是不是软链接 —— 只能问它的**父目录列表**（lstat 语义）。
+    /// 不能用 fs.Stat/GetAttributes：那个是跟随语义，链接指向目录时它回答"是目录"。
+    /// 查不到（父目录列不出来）时返回 false，按普通目录走原逻辑。</summary>
+    private static bool IsSymlinkLeaf(IRemoteFileSystem fs, string path)
+    {
+        try
+        {
+            int slash = path.LastIndexOf('/');
+            if (slash < 0) return false;
+            string parent = slash == 0 ? "/" : path[..slash];
+            string name = path[(slash + 1)..];
+            if (name.Length == 0) return false;
+            foreach (var e in fs.List(parent))
+                if (string.Equals(e.Name, name, StringComparison.Ordinal)) return e.IsSymlink;
+        }
+        catch { }
+        return false;
     }
 
     private static string SanitizeBridgeError(string message)
@@ -1514,10 +1597,22 @@ public sealed class RemoteBridgeService : IDisposable
                 continue;
             }
             var listing = await GetListingAsync(canonicalSite, currentPath);
-            if (listing.StartsWith("FAIL:", StringComparison.Ordinal))
-                throw new InvalidOperationException(listing[5..].Trim());
-            if (!ListingContainsDirectory(listing, segment))
+            if (!listing.StartsWith("FAIL:", StringComparison.Ordinal) &&
+                ListingContainsDirectory(listing, segment))
+            {
+                currentPath = childPath;
+                continue;
+            }
+            // 列不出这一段的父目录、或旧列表里没有它，都**不等于**目标不存在：父目录可以
+            // 是"可穿越不可列"的（/mnt/sdb1 这类 711），而 /mnt/sdb1/zhou 本身完全可访问。
+            // 与 WinSCP 对齐 —— 改成直接问这一段自己；仍不是目录才报错。
+            if (!await StatIsDirectoryAsync(canonicalSite, childPath))
+            {
+                if (listing.StartsWith("FAIL:", StringComparison.Ordinal))
+                    throw new InvalidOperationException(listing[5..].Trim());
                 throw new DirectoryNotFoundException($"Remote directory not found: {fullPath}");
+            }
+            Log($"预热：'{currentPath}' 不可列，按段 stat 命中 '{childPath}'");
             currentPath = childPath;
         }
 
@@ -1581,6 +1676,46 @@ public sealed class RemoteBridgeService : IDisposable
         return false;
     }
 
+    /// <summary>单路径 STAT 响应：命中回一行 ITEM + BRIDGE-END；不存在只回 BRIDGE-END
+    /// （0 条，不是错误）；连不上才回 FAIL。响应形状与 LIST 一致，所以 DLL 用同一个解析方。</summary>
+    private async Task<string> BuildStatAsync(string siteName, string remotePath)
+    {
+        try
+        {
+            await _providerGate.WaitAsync(_stop.Token);
+            try
+            {
+                var connection = FindConnection(siteName);
+                var path = NormalizeRemotePath(remotePath);
+                var fs = ProviderFactory.Get(connection);
+                var entry = fs.Stat(path);
+                _status?.ReportSite(siteName, true);
+                if (entry is null) return "BRIDGE-END\r\n";
+                int slash = path.LastIndexOf('/');
+                return BridgeFormat.ItemLine(entry, slash > 0 ? path[..slash] : "/") + "BRIDGE-END\r\n";
+            }
+            finally { _providerGate.Release(); }
+        }
+        catch (Exception ex)
+        {
+            if (!string.IsNullOrWhiteSpace(siteName)) ProviderFactory.Invalidate(siteName);
+            return $"FAIL: {ex.Message.Replace('\r', ' ').Replace('\n', ' ')}\n";
+        }
+    }
+
+    /// <summary>问某一段自己"在不在、是不是目录"。连接故障照原话抛（那是站点问题，
+    /// 不能报成"用户的路径写错了"）；不存在或不是目录才返回 false。</summary>
+    private async Task<bool> StatIsDirectoryAsync(string siteName, string path)
+    {
+        var text = await BuildStatAsync(siteName, path);
+        if (text.StartsWith("FAIL:", StringComparison.Ordinal))
+            throw new InvalidOperationException(text[5..].Trim());
+        var first = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (first is null || !first.StartsWith("ITEM\t", StringComparison.Ordinal)) return false;
+        var fields = first.TrimEnd('\r').Split('\t');
+        return fields.Length > 6 && fields[6] == "1";
+    }
+
     private async Task<string> BuildListingAsync(string siteName, string remotePath)
     {
         try
@@ -1626,17 +1761,7 @@ public sealed class RemoteBridgeService : IDisposable
                     }
                 }
                 foreach (var entry in entries)
-                {
-                    var mode = string.IsNullOrEmpty(entry.ModeDisplay) ? (entry.IsDirectory ? "drwxr-xr-x" : "-rw-r--r--") : entry.ModeDisplay;
-                    var mtime = entry.LastWriteTime.HasValue ? new DateTimeOffset(entry.LastWriteTime.Value.ToUniversalTime()).ToUnixTimeSeconds().ToString() : "0";
-                    text.Append("ITEM\t").Append(mode).Append('\t').Append(mtime).Append('\t').Append(entry.Size).Append('\t')
-                        .Append(entry.OwnerDisplay).Append('\t').Append(entry.GroupDisplay).Append('\t')
-                        .Append(entry.IsDirectory ? 1 : 0).Append('\t').Append(entry.IsSymlink ? 1 : 0).Append('\t')
-                        .Append(remotePath).Append('\t').Append(entry.Name).Append('\t').Append(entry.Uid).Append('\t').Append(entry.Gid)
-                        // 第 13 列：服务器时区偏移（分钟），-1 = 未探测。DLL 要靠它渲染
-                        // 「服务器时区」口径；老解析方只读前 12 列，多这一列不影响它们。
-                        .Append('\t').Append(entry.ServerUtcOffsetMinutes?.ToString() ?? "-1").AppendLine();
-                }
+                    text.Append(BridgeFormat.ItemLine(entry, remotePath));
                 text.AppendLine("BRIDGE-END");
                 var listingText = text.ToString();
                 // 每次真实 LIST 成功后记进持久缓存：同一条 erf: 地址下次直达就不用再走网络。

@@ -318,7 +318,9 @@ inline BOOL FtpBridgeWriteLine(HANDLE pipe, PCWSTR value)
     return WriteFile(pipe, line.data(), (DWORD)line.size(), &written, NULL) && written == line.size();
 }
 
-inline BOOL FtpBridgeList(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG timeoutMs = 8000)
+// 一次"问路径"的桥接请求：LIST = 列整个目录，STAT = 只问这一个路径自己（不碰父目录的列表）。
+// 两者响应形状完全一致（13 列 ITEM 行 + BRIDGE-END），所以读方也共用。
+inline BOOL FtpBridgeQuery(PCWSTR operation, PCWSTR site, PCWSTR path, std::string &text, ULONGLONG timeoutMs)
 {
     text.clear();
     const WCHAR pipeName[] = L"\\\\.\\pipe\\ExplorerRemoteFs.Bridge.v1";
@@ -338,11 +340,11 @@ inline BOOL FtpBridgeList(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG
     }
     if (pipe == INVALID_HANDLE_VALUE)
     {
-        ProbeLog(L"[BRIDGE] unavailable site='%s' path='%s' err=%lu elapsed=%llu", site, path ? path : L"/", lastError, GetTickCount64() - started);
+        ProbeLog(L"[BRIDGE] unavailable op=%s site='%s' path='%s' err=%lu elapsed=%llu", operation, site, path ? path : L"/", lastError, GetTickCount64() - started);
         return FALSE;
     }
 
-    BOOL sent = FtpBridgeWriteLine(pipe, L"LIST") && FtpBridgeWriteLine(pipe, site) &&
+    BOOL sent = FtpBridgeWriteLine(pipe, operation) && FtpBridgeWriteLine(pipe, site) &&
                 FtpBridgeWriteLine(pipe, (path && path[0]) ? path : L"/");
     if (sent)
     {
@@ -377,8 +379,21 @@ inline BOOL FtpBridgeList(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG
     CloseHandle(pipe);
     BOOL complete = text.find("BRIDGE-END\r\n") != std::string::npos ||
                     text.find("BRIDGE-END\n") != std::string::npos || text.rfind("FAIL:", 0) == 0;
-    ProbeLog(L"[BRIDGE] site='%s' path='%s' sent=%d complete=%d bytes=%u elapsed=%llu", site, path ? path : L"/", sent, complete, (UINT)text.size(), GetTickCount64() - started);
+    ProbeLog(L"[BRIDGE] op=%s site='%s' path='%s' sent=%d complete=%d bytes=%u elapsed=%llu",
+             operation, site, path ? path : L"/", sent, complete, (UINT)text.size(), GetTickCount64() - started);
     return sent && complete;
+}
+
+inline BOOL FtpBridgeList(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG timeoutMs = 8000)
+{
+    return FtpBridgeQuery(L"LIST", site, path, text, timeoutMs);
+}
+
+// 只问一个路径自己。祖先"可穿越不可列"时（/mnt/sdb1 这类 711）靠它把地址栏的深层路径绑上。
+// 时间预算给得比 LIST 短：它答不上来就意味着这条路走不通，别把 shell 的解析线程拖住。
+inline BOOL FtpBridgeStat(PCWSTR site, PCWSTR path, std::string &text)
+{
+    return FtpBridgeQuery(L"STAT", site, path, text, 4000);
 }
 
 // Synchronous mutation request to the resident service.  This is used from
@@ -2019,6 +2034,31 @@ inline BOOL FtpParseBridgeItems(PCWSTR site, PCWSTR path, const std::string &tex
     return TRUE;
 }
 
+// 起一次一次性 CLI（常驻服务没跑时的兜底），把它的 stdout+stderr 读进 text。
+// verbArgs 形如 L"pipe \"WSL\" \"/\"" —— LIST 与 STAT 共用，免得再养一份进程管道代码。
+inline BOOL FtpRunCliToText(PCWSTR verbArgs, std::string &text)
+{
+    WCHAR cmd[1400];
+    StringCchPrintf(cmd, ARRAYSIZE(cmd), L"\"%s\" %s", GetCliPath(), verbArgs);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return FALSE;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    BOOL spawned = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (!spawned) { CloseHandle(rd); return FALSE; }
+    char buf[4096]; DWORD got = 0;
+    while (ReadFile(rd, buf, sizeof(buf), &got, NULL) && got) text.append(buf, got);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, 8000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return TRUE;
+}
+
 // 真正走一次网络：先常驻桥接，失败再起一次 CLI 子进程（与旧 FtpListCached 一致）。
 inline BOOL FtpFetchLiveListing(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> &listed)
 {
@@ -2027,28 +2067,30 @@ inline BOOL FtpFetchLiveListing(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> 
     std::string text;
     if (!FtpBridgeList(site, pszPath, text))
     {
-        WCHAR cmd[1200];
-        StringCchPrintf(cmd, ARRAYSIZE(cmd),
-            L"\"%s\" pipe \"%s\" \"%s\"",
-            GetCliPath(), site, pszPath);
-        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-        HANDLE rd = NULL, wr = NULL;
-        if (!CreatePipe(&rd, &wr, &sa, 0)) return FALSE;
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-        STARTUPINFOW si = { sizeof(si) };
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        PROCESS_INFORMATION pi = {};
-        BOOL spawned = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-        CloseHandle(wr);
-        if (!spawned) { CloseHandle(rd); return FALSE; }
-        char buf[4096]; DWORD got = 0;
-        while (ReadFile(rd, buf, sizeof(buf), &got, NULL) && got) text.append(buf, got);
-        CloseHandle(rd);
-        WaitForSingleObject(pi.hProcess, 8000);
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        WCHAR args[1300];
+        StringCchPrintf(args, ARRAYSIZE(args), L"pipe \"%s\" \"%s\"", site, pszPath);
+        if (!FtpRunCliToText(args, text)) return FALSE;
     }
     return FtpParseBridgeItems(site, pszPath, text, listed);
+}
+
+// 只问"这一个路径自己是什么"，不列它的父目录。命中则填 out 返回 TRUE。
+// 地址栏直达深层路径时必需：祖先可以是"可穿越不可列"的（/mnt/sdb1 这类 711），
+// 逐段列父目录会在第一个这样的祖先上失败，而目标本身完全可访问 —— WinSCP 就是直接
+// stat 全路径，从不要求祖先可读。桥接不在时退化成一次 CLI stat（同格式）。
+inline BOOL FtpStatProbe(PCWSTR site, PCWSTR fullPath, FTPENTRY *out)
+{
+    std::string text;
+    if (!FtpBridgeStat(site, fullPath, text))
+    {
+        WCHAR args[1300];
+        StringCchPrintf(args, ARRAYSIZE(args), L"stat \"%s\" \"%s\"", site, fullPath);
+        if (!FtpRunCliToText(args, text)) return FALSE;
+    }
+    std::vector<FTPENTRY> items;
+    if (!FtpParseBridgeItems(site, fullPath, text, items) || items.empty()) return FALSE;
+    if (out) *out = items.front();
+    return TRUE;
 }
 
 // 强制刷新（2026-09-21）：绕过内存+磁盘快照，直接拉一次服务器 LIST 并替换缓存键。
