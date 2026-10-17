@@ -511,7 +511,10 @@ public partial class AppSettingsWindow : Window
         if (moved > 0) text += (Ui.IsEnglish ? $", moved aside {moved}" : $"，改名让位 {moved} 个");
         if (stuck.Count > 0)
             text += (Ui.IsEnglish ? ", STILL LOCKED: " : "，仍被占用：") + string.Join(", ", stuck.Take(4))
-                  + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty);
+                  + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty)
+                  + (Ui.IsEnglish
+                        ? "\n(Explorer is still running the OLD extension: reinstall and tick 'restart Explorer', or restart it once.)"
+                        : "\n（原因：资源管理器里加载的还是旧版扩展 —— 旧版按不允许删除的方式开着日志。\n重新安装并勾上「安装完成后重启资源管理器」，或自己重启一次资源管理器，之后就删得掉了。）");
         return text;
     }
 

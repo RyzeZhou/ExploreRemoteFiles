@@ -249,6 +249,17 @@ Filename: "{app}\README.txt"; Description: "查看说明文件"; Flags: shellexe
 ; "自动化测试为什么没发现"同一类错误：能跑通的路径和被测的路径不是同一条）。
 Filename: "{cmd}"; Parameters: "/c ""{sys}\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""{app}\wsl-agent\install-agent.ps1"" -Distro ""{code:FindFirstWslDistro}"" >> ""{userappdata}\ExplorerRemoteFs\agent-install.log"" 2>&1"; \
     Flags: runhidden; Tasks: wslagent
+; restartshell 任务：真正结束并拉回资源管理器，让新扩展立刻生效。
+; **这条之前根本不存在** —— 第 109 行只有勾选项定义，[Run] 里没有承接动作，
+; 所以"勾了重启资源管理器"其实什么都没做，explorer 里一直跑到下次开机都是旧 DLL。
+; 这就是"装了新版还报被占用/行为没变"的直接原因（旧扩展按不含 FILE_SHARE_DELETE 的
+; 方式开着日志，那种句柄连改名都会被拒）。
+; 安全性照文件头那一节的教训来：**不带 /T**（/T 会连安装程序自己所在的进程树一起杀，
+; 2026-09-18 的黑屏事故就是这么来的），也**不碰 AutoRestartShell**（不把它写成 0，
+; 所以就算这里没拉回来，Windows 自己也会把 explorer 起回来）。
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
+    Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process; Start-Sleep -Milliseconds 900; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }"""; \
+    Flags: runhidden; Tasks: restartshell
 
 [UninstallRun]
 ; 卸载前先结束占用文件的进程（卸载器自己也会在 [Code] 里再杀一次，双保险）。
