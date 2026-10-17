@@ -434,7 +434,12 @@ public partial class AppSettingsWindow : Window
                   (listingOk ? reply : (Ui.IsEnglish ? "failed - " : "失败 -") + reply));
 
         lines.Add(ClearFolder(FileCachePathBox.Text, Ui.IsEnglish ? "File cache" : "文件缓存"));
-        lines.Add(ClearFolder(MetadataCachePathBox.Text, Ui.IsEnglish ? "Metadata cache" : "元数据缓存"));
+        // 元数据缓存不再"删文件"：清空它的表内容就是清缓存（上面 CACHE-CLEAR 已经
+        // DELETE 掉 dir_cache / bridge_listings）。删 .db 既要和别的进程的句柄抢，又会把
+        // 正在用的库换成空壳，反而制造"缓存像一直是空的"—— 清内容才是这件事的本意。
+        lines.Add(Ui.IsEnglish
+            ? "Metadata cache: tables emptied (the .db file itself is kept on purpose)"
+            : "元数据缓存：已清空表内容（.db 文件按设计保留，不去删它）");
 
         ShowResult(Ui.IsEnglish ? "Caches deleted" : "删除缓存", string.Join("\n", lines));
     }
