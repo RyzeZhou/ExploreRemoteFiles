@@ -415,7 +415,6 @@ public partial class AppSettingsWindow : Window
     private void OnClearDirCache(object sender, RoutedEventArgs e)
     {
         var lines = new List<string>();
-        BumpCacheEpoch();
         string? reply;
         try
         {
@@ -442,7 +441,6 @@ public partial class AppSettingsWindow : Window
 
     private void OnDeleteLogs(object sender, RoutedEventArgs e)
     {
-        BumpCacheEpoch();   // 先让 explorer 放掉日志句柄，再删
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ExplorerRemoteFs", "logs");
         ShowResult(Ui.IsEnglish ? "Logs deleted" : "删除日志", ClearFolder(dir, Ui.IsEnglish ? "Logs" : "日志"));
@@ -463,58 +461,33 @@ public partial class AppSettingsWindow : Window
         catch { }
     }
 
-    /// <summary>删掉目录里的文件（不删目录本身）。删不动时不报"被占用"就收工：
-    /// 先等 explorer 释放句柄（最多 ~6 秒，边等边重试），实在还不行就**改名让位**——
-    /// 名字腾出来了，缓存立刻能用新的，孤儿文件等 explorer 关句柄时自然消失。</summary>
+    /// <summary>删掉目录里的文件（不删目录本身）。
+    /// 扩展侧不再有常驻句柄（日志带 FILE_SHARE_DELETE、缓存库随用随关），所以这里不需要
+    /// "重试 / 改名让位 / 让用户去重启资源管理器"那一套 —— 删不动就是真有人在做实事
+    /// （例如一次还在跑的传输），把文件名如实报出来即可。</summary>
     private string ClearFolder(string? path, string label)
     {
         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
             return label + ": " + (Ui.IsEnglish ? "no such directory" : "目录不存在");
         // .NET 的 SqliteConnection 是按连接串**池化**的：`using` 只把连接还给池，句柄并不还给 OS。
-        // 实测（2026-10-17）：池没清之前删 .db，删完下一次访问会写进一个已经"删除待定"的孤儿文件 ——
-        // 缓存看起来永远是空的。所以清文件之前先把本进程的池全清掉。
+        // 池不清就去删 .db，之后会写进一个"删除待定"的孤儿文件 —— 缓存看起来永远是空的。
         try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
-        int deleted = 0, moved = 0;
+        int deleted = 0;
         var stuck = new List<string>();
-        var stamp = DateTime.Now.ToString("HHmmss");
         try
         {
             foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
             {
-                bool done = false;
-                for (int attempt = 0; attempt < 12 && !done; attempt++)
-                {
-                    try { File.Delete(file); deleted++; done = true; }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                    if (done) break;
-                    Thread.Sleep(500);
-                    if (attempt == 5)   // 句柄还没放手 → 试改名让位
-                    {
-                        try
-                        {
-                            var aside = file + ".erf-old-" + stamp;
-                            File.Move(file, aside);
-                            moved++;
-                            try { File.Delete(aside); } catch { }   // 它已经不再占名字，能删就顺手删
-                            done = true;
-                        }
-                        catch { }
-                    }
-                }
-                if (!done) stuck.Add(Path.GetFileName(file));
+                try { File.Delete(file); deleted++; }
+                catch (Exception ex) { stuck.Add(Path.GetFileName(file) + "(" + ex.GetType().Name + ")"); }
             }
         }
         catch (Exception ex) { return label + ": " + (Ui.IsEnglish ? "failed - " : "失败 -") + ex.Message; }
         var text = label + ": " + (Ui.IsEnglish ? "deleted " : "已删 ") + deleted
             + (Ui.IsEnglish ? " files" : " 个文件");
-        if (moved > 0) text += (Ui.IsEnglish ? $", moved aside {moved}" : $"，改名让位 {moved} 个");
         if (stuck.Count > 0)
             text += (Ui.IsEnglish ? ", STILL LOCKED: " : "，仍被占用：") + string.Join(", ", stuck.Take(4))
-                  + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty)
-                  + (Ui.IsEnglish
-                        ? "\n(Explorer is still running the OLD extension: reinstall and tick 'restart Explorer', or restart it once.)"
-                        : "\n（原因：资源管理器里加载的还是旧版扩展 —— 旧版按不允许删除的方式开着日志。\n重新安装并勾上「安装完成后重启资源管理器」，或自己重启一次资源管理器，之后就删得掉了。）");
+                  + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty);
         return text;
     }
 
