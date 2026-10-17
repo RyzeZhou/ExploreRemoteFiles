@@ -391,9 +391,9 @@ inline BOOL FtpBridgeList(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG
 
 // 只问一个路径自己。祖先"可穿越不可列"时（/mnt/sdb1 这类 711）靠它把地址栏的深层路径绑上。
 // 时间预算给得比 LIST 短：它答不上来就意味着这条路走不通，别把 shell 的解析线程拖住。
-inline BOOL FtpBridgeStat(PCWSTR site, PCWSTR path, std::string &text)
+inline BOOL FtpBridgeStat(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG timeoutMs = 1200)
 {
-    return FtpBridgeQuery(L"STAT", site, path, text, 4000);
+    return FtpBridgeQuery(L"STAT", site, path, text, timeoutMs);
 }
 
 // Synchronous mutation request to the resident service.  This is used from
@@ -2083,18 +2083,28 @@ inline BOOL FtpFetchLiveListing(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> 
 // stat 全路径，从不要求祖先可读。桥接不在时退化成一次 CLI stat（同格式）。
 inline BOOL FtpStatProbe(PCWSTR site, PCWSTR fullPath, FTPENTRY *out)
 {
-    std::string text;
-    if (!FtpBridgeStat(site, fullPath, text))
+    // 这条走的是 shell 的解析路径（ParseDisplayName），**必须便宜且有界**：
+    //   * 不起 CLI 子进程（一次 CLI = 一次全新登录，秒级，正是"每个目录转 3 秒"的量级）；
+    //   * 桥接超时压到 1.2 秒；
+    //   * 每个进程 30 秒内最多问 6 次 —— 问不到就退回原来的"报找不到"，
+    //     因为这只该在"父目录确实不可列"的地址栏直达场景里兜一次底。
+    static volatile LONG s_budget = 0;
+    static volatile ULONGLONG s_window = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - s_window > 30000) { s_window = now; s_budget = 0; }
+    if (InterlockedIncrement(&s_budget) > 6)
     {
-        WCHAR args[1300];
-        StringCchPrintf(args, ARRAYSIZE(args), L"stat \"%s\" \"%s\"", site, fullPath);
-        if (!FtpRunCliToText(args, text)) return FALSE;
+        ProbeLog(L"[STAT] 限流跳过 site='%s' path='%s'（30 秒内已问过 6 次）", site, fullPath);
+        return FALSE;
     }
+    std::string text;
+    if (!FtpBridgeStat(site, fullPath, text)) return FALSE;
     std::vector<FTPENTRY> items;
     if (!FtpParseBridgeItems(site, fullPath, text, items) || items.empty()) return FALSE;
     if (out) *out = items.front();
     return TRUE;
 }
+
 
 // 强制刷新（2026-09-21）：绕过内存+磁盘快照，直接拉一次服务器 LIST 并替换缓存键。
 // 给"后台预取 / 解析未命中重试 / 超龄重验"用。之前 FtpPrefetchQuiet 调的是

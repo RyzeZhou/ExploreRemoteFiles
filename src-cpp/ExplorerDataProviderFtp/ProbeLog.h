@@ -206,26 +206,41 @@ inline const wchar_t *ErfProbeLogPath()
 
 inline void ErfProbeLog(const wchar_t *fmt, ...)
 {
+    // 与主日志同一套写法：**句柄保留**，但带 FILE_SHARE_DELETE 所以随时能被删；
+    // 每 2 秒查一次路径，被删掉就重开。之前这里是"每行 open/close"，而 [BAG]/[ENUM]
+    // 这类行落在 BindToObject / EnumObjects 上（导航树也要走），一次打开目录就是几十次
+    // 文件创建 → 用户实测"首屏转 3 秒、滚动卡、连左侧导航树都要等 2 秒"。
+    static FILE *s_slot = NULL;
+    static ULONGLONG s_lastAliveCheck = 0;
     const wchar_t *path = ErfProbeLogPath();
     if (!path[0]) return;
-
-    FILE *f = _wfsopen(path, L"a, ccs=UTF-8", _SH_DENYNO);
-    if (!f) return;
-
-    SYSTEMTIME st = {};
-    GetLocalTime(&st);
-    BOOL fresh = (_ftelli64(f) == 0);
-    if (fresh)
+    CRITICAL_SECTION &cs = ProbeLogCs();
+    EnterCriticalSection(&cs);
+    ULONGLONG now = GetTickCount64();
+    if (s_slot && now - s_lastAliveCheck > 2000)
     {
-        // 文件头写清是哪一次构建产出的：将来"用户跑的到底是哪版"不用再靠哈希对。
-        fwprintf(f, L"# ERF 取证日志  build=%hs %hs  pid=%lu\n",
-                 __DATE__, __TIME__, GetCurrentProcessId());
+        s_lastAliveCheck = now;
+        if (INVALID_FILE_ATTRIBUTES == GetFileAttributesW(path)) { fclose(s_slot); s_slot = NULL; }
     }
-    fwprintf(f, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list args;
-    va_start(args, fmt);
-    vfwprintf(f, fmt, args);
-    va_end(args);
-    fwprintf(f, L"\n");
-    fclose(f);
+    if (!s_slot) s_slot = OpenSharedLogFile(path);
+    if (s_slot)
+    {
+        if (_ftelli64(s_slot) > 40LL * 1024 * 1024) { fclose(s_slot); s_slot = OpenSharedLogFile(path, true); }
+        if (s_slot)
+        {
+            if (_ftelli64(s_slot) == 0)
+                fwprintf(s_slot, L"# ERF 取证日志  build=%hs %hs  pid=%lu\n",
+                         __DATE__, __TIME__, GetCurrentProcessId());
+            SYSTEMTIME st = {};
+            GetLocalTime(&st);
+            fwprintf(s_slot, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            va_list args;
+            va_start(args, fmt);
+            vfwprintf(s_slot, fmt, args);
+            va_end(args);
+            fwprintf(s_slot, L"\n");
+            fflush(s_slot);
+        }
+    }
+    LeaveCriticalSection(&cs);
 }
