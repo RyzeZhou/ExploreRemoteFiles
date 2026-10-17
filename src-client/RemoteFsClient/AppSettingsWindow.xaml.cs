@@ -415,6 +415,7 @@ public partial class AppSettingsWindow : Window
     private void OnClearDirCache(object sender, RoutedEventArgs e)
     {
         var lines = new List<string>();
+        BumpCacheEpoch();
         string? reply;
         try
         {
@@ -441,36 +442,73 @@ public partial class AppSettingsWindow : Window
 
     private void OnDeleteLogs(object sender, RoutedEventArgs e)
     {
+        BumpCacheEpoch();   // 先让 explorer 放掉日志句柄，再删
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ExplorerRemoteFs", "logs");
         ShowResult(Ui.IsEnglish ? "Logs deleted" : "删除日志", ClearFolder(dir, Ui.IsEnglish ? "Logs" : "日志"));
     }
 
-    /// <summary>删掉目录里的文件（不删目录本身）。打不开的（被句柄占住）计数并报出名字，
-    /// 不静默跳过 —— "缓存被锁、删不掉"这件事本身就是用户报的问题。</summary>
+    /// <summary>通知每一个加载了扩展的 explorer 进程"把缓存句柄放掉"：把注册表 CacheEpoch 加一，
+    /// DLL 在下一次活动（写日志 / 目录枚举，内部 2 秒限流）看到变化就自己关闭 sqlite 连接和
+    /// 日志句柄。**只删文件是不够的** —— 攥着文件的是 explorer 自己，退出常驻服务也没用。</summary>
+    private static void BumpCacheEpoch()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\ExplorerRemoteFs");
+            if (key is null) return;
+            var current = key.GetValue("CacheEpoch") is int v ? v : 0;
+            key.SetValue("CacheEpoch", current + 1, Microsoft.Win32.RegistryValueKind.DWord);
+        }
+        catch { }
+    }
+
+    /// <summary>删掉目录里的文件（不删目录本身）。删不动时不报"被占用"就收工：
+    /// 先等 explorer 释放句柄（最多 ~6 秒，边等边重试），实在还不行就**改名让位**——
+    /// 名字腾出来了，缓存立刻能用新的，孤儿文件等 explorer 关句柄时自然消失。</summary>
     private string ClearFolder(string? path, string label)
     {
         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
             return label + ": " + (Ui.IsEnglish ? "no such directory" : "目录不存在");
-        int ok = 0;
-        var locked = new List<string>();
+        int deleted = 0, moved = 0;
+        var stuck = new List<string>();
+        var stamp = DateTime.Now.ToString("HHmmss");
         try
         {
             foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
             {
-                try { File.Delete(file); ok++; }
-                catch (IOException) { locked.Add(Path.GetFileName(file)); }
-                catch (UnauthorizedAccessException) { locked.Add(Path.GetFileName(file)); }
+                bool done = false;
+                for (int attempt = 0; attempt < 12 && !done; attempt++)
+                {
+                    try { File.Delete(file); deleted++; done = true; }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                    if (done) break;
+                    Thread.Sleep(500);
+                    if (attempt == 5)   // 句柄还没放手 → 试改名让位
+                    {
+                        try
+                        {
+                            var aside = file + ".erf-old-" + stamp;
+                            File.Move(file, aside);
+                            moved++;
+                            try { File.Delete(aside); } catch { }   // 它已经不再占名字，能删就顺手删
+                            done = true;
+                        }
+                        catch { }
+                    }
+                }
+                if (!done) stuck.Add(Path.GetFileName(file));
             }
         }
         catch (Exception ex) { return label + ": " + (Ui.IsEnglish ? "failed - " : "失败 -") + ex.Message; }
-        var tail = locked.Count == 0 ? string.Empty
-            : (Ui.IsEnglish ? " ; locked: " : "；被占用：") + string.Join(", ", locked.Take(4))
-              + (locked.Count > 4 ? " +" + (locked.Count - 4) : string.Empty);
-        return label + ": " + (Ui.IsEnglish ? "deleted " : "已删 ") + ok
-            + (Ui.IsEnglish ? " files" : " 个文件")
-            + (locked.Count == 0 ? string.Empty : (Ui.IsEnglish ? ", locked " : "，被占用 ") + locked.Count)
-            + tail;
+        var text = label + ": " + (Ui.IsEnglish ? "deleted " : "已删 ") + deleted
+            + (Ui.IsEnglish ? " files" : " 个文件");
+        if (moved > 0) text += (Ui.IsEnglish ? $", moved aside {moved}" : $"，改名让位 {moved} 个");
+        if (stuck.Count > 0)
+            text += (Ui.IsEnglish ? ", STILL LOCKED: " : "，仍被占用：") + string.Join(", ", stuck.Take(4))
+                  + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty);
+        return text;
     }
 
     private void ShowResult(string title, string body) =>

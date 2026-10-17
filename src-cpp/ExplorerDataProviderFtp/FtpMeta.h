@@ -1103,13 +1103,27 @@ inline std::string FtpUtf8(PCWSTR w)
     return s;
 }
 inline SRWLOCK &FtpDbLock() { static SRWLOCK lock = SRWLOCK_INIT; return lock; }
+inline sqlite3 *&FtpDbHandle() { static sqlite3 *v = NULL; return v; }
+inline LONG &FtpDbState() { static LONG v = 0; return v; }   // 0=未尝试 1=可用 -1=失败
+
+// 「删除全部缓存」的释放钩子（2026-10-17）：关掉本进程的长期 sqlite 连接，
+// 让 explorer 不再攥着 erf-cache.db —— 钩子里**不能写日志**，否则会把刚释放的
+// 日志句柄又开回来（日志由 ErfCacheEpochTick 在钩子之后统一释放）。
+inline void ErfReleaseCacheHandles()
+{
+    AcquireSRWLockExclusive(&FtpDbLock());
+    if (FtpDbHandle()) { sqlite3_close(FtpDbHandle()); FtpDbHandle() = NULL; }
+    FtpDbState() = 0;
+    ReleaseSRWLockExclusive(&FtpDbLock());
+}
 
 // 懒打开、同进程共享一个连接（SQLITE_OPEN_FULLMUTEX：任意线程调用都安全）。
 // 打开/建表失败只记住失败，绝不让缓存问题拖垮 Shell 调用。
 inline sqlite3 *FtpDb()
 {
-    static sqlite3 *s_db = NULL;
-    static LONG s_state = 0;                 // 0=未尝试 1=可用 -1=失败
+    sqlite3 *&s_db = FtpDbHandle();
+    LONG &s_state = FtpDbState();
+    ErfCacheReleaseHook() = ErfReleaseCacheHandles;   // 注册一次，供 CacheEpoch 变更时回调
     if (s_state == 1) return s_db;
     AcquireSRWLockExclusive(&FtpDbLock());
     if (s_state == 0)

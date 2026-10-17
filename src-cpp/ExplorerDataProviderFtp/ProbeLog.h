@@ -23,6 +23,8 @@
 #include <shlobj.h>
 #include <strsafe.h>
 #include <stdio.h>
+#include <io.h>       // _open_osfhandle / _close / _O_APPEND
+#include <fcntl.h>
 #include <stdarg.h>
 #include <share.h>
 
@@ -53,27 +55,88 @@ inline const wchar_t *ProbeLogPath()
     return s_path;
 }
 
-inline void ProbeLog(const wchar_t *fmt, ...){
-    static FILE *s_f = NULL;
-    static CRITICAL_SECTION s_lock = {};
-    static bool s_init = false;
-    if (!s_init)
+inline CRITICAL_SECTION &ProbeLogCs()
+{
+    static CRITICAL_SECTION cs = {};
+    static bool init = false;
+    if (!init) { InitializeCriticalSection(&cs); init = true; }
+    return cs;
+}
+
+// 日志句柄放在可被别处访问的位置：设置里点「删除日志」时，本进程要能主动关掉它，
+// 否则文件一直被 explorer 攥着，"删除"就只能报占用（2026-10-17）。
+inline FILE **ProbeLogFileSlot()
+{
+    static FILE *f = NULL;
+    return &f;
+}
+
+// 打开方式必须显式带 FILE_SHARE_DELETE：UCRT 的 _SH_DENYNO 映射里并没有它，
+// 于是别的进程既删不掉也改不了名 —— 这就是"退出 ERF 服务程序还是被锁"的一半原因。
+inline FILE *OpenSharedLogFile(const wchar_t *path, bool truncate = false)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, truncate ? CREATE_ALWAYS : OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    int fd = _open_osfhandle((intptr_t)h, _O_APPEND | _O_TEXT);
+    if (fd < 0) { CloseHandle(h); return NULL; }
+    FILE *f = _fdopen(fd, truncate ? "w, ccs=UTF-8" : "a, ccs=UTF-8");
+    if (!f) { _close(fd); return NULL; }
+    if (!truncate) fseek(f, 0, SEEK_END);
+    return f;
+}
+
+inline void ProbeLogRelease()
+{
+    FILE **slot = ProbeLogFileSlot();
+    EnterCriticalSection(&ProbeLogCs());
+    if (*slot) { fclose(*slot); *slot = NULL; }
+    LeaveCriticalSection(&ProbeLogCs());
+}
+
+// ── 缓存/日志「解除占用」（2026-10-17）────────────────────────────────────
+// 设置里点「删除全部缓存」时，真正攥着 erf-cache.db 和日志文件的是**加载了本 DLL 的
+// explorer 进程**：这里一个长期 sqlite 连接 + 一个长期 FILE*。只删文件必然报"被占用"，
+// 退出常驻服务也没用（那就是 explorer）。改法：客户端把注册表 CacheEpoch 加一，
+// 本进程在正常活动点上（写日志 / 枚举）看到 epoch 变了，就主动关掉这两个句柄，
+// 文件立刻可删。sqlite 的关闭由 FtpMeta.h 注册的钩子负责（这里不认识 sqlite）。
+typedef void (*ErfCacheReleaseFn)();
+inline ErfCacheReleaseFn &ErfCacheReleaseHook() { static ErfCacheReleaseFn v = NULL; return v; }
+
+inline void ErfCacheEpochTick()
+{
+    static LONG s_seen = 0x7FFFFFFF;      // 0x7FFFFFFF = 还没读过
+    static ULONGLONG s_lastCheck = 0;
+    ULONGLONG now = GetTickCount64();
+    if (s_seen != 0x7FFFFFFF && now - s_lastCheck < 2000) return;
+    s_lastCheck = now;
+    DWORD v = 0;
+    DWORD cb = sizeof(v);
+    if (ERROR_SUCCESS != RegGetValueW(HKEY_CURRENT_USER, L"Software\\ExplorerRemoteFs",
+                                      L"CacheEpoch", RRF_RT_REG_DWORD, NULL, &v, &cb))
     {
-        InitializeCriticalSection(&s_lock);
-        s_init = true;
+        if (s_seen == 0x7FFFFFFF) s_seen = 0;
+        return;
     }
+    if (s_seen == 0x7FFFFFFF) { s_seen = (LONG)v; return; }
+    if (s_seen == (LONG)v) return;
+    s_seen = (LONG)v;
+    if (ErfCacheReleaseHook()) ErfCacheReleaseHook();      // 关 sqlite + 清内存列表
+    ProbeLogRelease();                                      // 关日志句柄（下一次写自动重开）
+}
+
+inline void ProbeLog(const wchar_t *fmt, ...){
+    ErfCacheEpochTick();
+    FILE *&s_f = *ProbeLogFileSlot();
+    CRITICAL_SECTION &s_lock = ProbeLogCs();
     EnterCriticalSection(&s_lock);
     if (!s_f)
     {
-        // _SH_DENYNO: keep the log readable by other processes (diagnostics).
-        //
-        // ccs=UTF-8 不能省：文本模式下 fwprintf 按 CRT 的当前 locale（默认 "C"）把宽字符
-        // 转成本地代码页，**只要行里出现非 ASCII 字符，那一行就从那里被截断**。
-        // 实测（2026-09-18）：24802 行日志里含中文的行数 = 0，
-        // `[DIAG] PropSheet: hwnd=… parent=…`（ContextMenu.cpp 的取证行）只剩 "[DIAG] PropSheet: "
-        // —— 中文写在参数后面，两个 HWND 全丢了，害得 Win11 上的问题没法定位。
+        // ccs=UTF-8 不能省（见上）：改成 CreateFile 之后仍然走 CRT 文本层，行为一致。
         const wchar_t *path = ProbeLogPath();
-        if (path[0]) s_f = _wfsopen(path, L"a, ccs=UTF-8", _SH_DENYNO);
+        if (path[0]) s_f = OpenSharedLogFile(path);
     }
     if (s_f)
     {
@@ -82,7 +145,7 @@ inline void ProbeLog(const wchar_t *fmt, ...){
         {
             fclose(s_f);
             const wchar_t *path = ProbeLogPath();
-            s_f = path[0] ? _wfsopen(path, L"w, ccs=UTF-8", _SH_DENYNO) : NULL;
+            s_f = path[0] ? OpenSharedLogFile(path, true) : NULL;
         }
         if (s_f)
         {
