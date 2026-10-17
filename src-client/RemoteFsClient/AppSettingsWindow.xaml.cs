@@ -470,6 +470,10 @@ public partial class AppSettingsWindow : Window
     {
         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
             return label + ": " + (Ui.IsEnglish ? "no such directory" : "目录不存在");
+        // .NET 的 SqliteConnection 是按连接串**池化**的：`using` 只把连接还给池，句柄并不还给 OS。
+        // 实测（2026-10-17）：池没清之前删 .db，删完下一次访问会写进一个已经"删除待定"的孤儿文件 ——
+        // 缓存看起来永远是空的。所以清文件之前先把本进程的池全清掉。
+        try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
         int deleted = 0, moved = 0;
         var stuck = new List<string>();
         var stamp = DateTime.Now.ToString("HHmmss");
