@@ -1608,8 +1608,11 @@ public sealed class RemoteBridgeService : IDisposable
             // 与 WinSCP 对齐 —— 改成直接问这一段自己；仍不是目录才报错。
             if (!await StatIsDirectoryAsync(canonicalSite, childPath))
             {
+                // 两件事分开说：上一轮这里只把 LIST 的原话抛出去，于是"名字根本不存在"
+                // 也报成 Permission denied —— 一句混着两种原因的错误，足以把人带偏一整轮排查。
                 if (listing.StartsWith("FAIL:", StringComparison.Ordinal))
-                    throw new InvalidOperationException(listing[5..].Trim());
+                    throw new DirectoryNotFoundException(
+                        $"'{childPath}' 不存在或无法确认（上级目录 '{currentPath}' 列不出来：{listing[5..].Trim()}）");
                 throw new DirectoryNotFoundException($"Remote directory not found: {fullPath}");
             }
             Log($"预热：'{currentPath}' 不可列，按段 stat 命中 '{childPath}'");
