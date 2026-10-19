@@ -1818,6 +1818,8 @@ private:
 };
 
 //  Called by the Shell to create the View Object and return it.
+static FOLDERLOGICALVIEWMODE ReadDefaultViewMode();   // 定义在文件后面，这里要用
+
 HRESULT CFolderViewImplFolder::CreateViewObject(HWND hwnd, REFIID riid, void **ppv)
 try
 {   // 2026-09-20 stop-the-bleed: no exception may ever escape back into the shell. /EHa lets catch(...) also catch SEH; the fault is logged by the VEH and the call fails cleanly.
@@ -1881,6 +1883,25 @@ try
             {
                 hr = SHCreateShellFolderView(&csfv, (IShellView**)ppv);
                 csfv.psfvcb->Release();
+                // 视图状态必须由我们**主动设**，不能只等 Explorer 来问：主机实测一个会话里
+                // 建视图 26 次，GetViewMode 只被问到 1 次 —— 其余全用注册表 BagMRU/Bags 里
+                // 那份历史状态恢复，所以"没改过视图却被钉成非详细信息 + (未指定)分组"清不掉、
+                // 重装也没用（那三样都碰不到 Explorer 的 bag）。产品口径是"默认详细信息、
+                // 不分组"，就在这里落定。代价：用户手工改的单个文件夹视图不会保留。
+                if (SUCCEEDED(hr) && ppv && *ppv)
+                {
+                    IFolderView2 *pv2 = NULL;
+                    if (SUCCEEDED(((IShellView *)*ppv)->QueryInterface(IID_PPV_ARGS(&pv2))))
+                    {
+                        // 本 SDK 里这套能力叫 SetViewModeAndIconSize（IFolderView 上没有 SetViewMode）；
+                        // 图标尺寸传 -1 = 不改。分组仍由 GetGroupByProperty 回答"无"来管。
+                        FOLDERLOGICALVIEWMODE m = ReadDefaultViewMode();
+                        HRESULT hrView = pv2->SetViewModeAndIconSize((FOLDERVIEWMODE)m, -1);
+                        ErfProbeLog(L"[VIEW] 已主动设视图 mode=%d hr=0x%08X path='%s'",
+                                    (int)m, hrView, m_szRemotePath);
+                        pv2->Release();
+                    }
+                }
             }
             csfv.pshf->Release();
         }
