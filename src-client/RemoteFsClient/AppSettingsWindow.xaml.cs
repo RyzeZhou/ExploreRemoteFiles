@@ -201,6 +201,7 @@ public partial class AppSettingsWindow : Window
         MruMaxLabel.Text = Ui.IsEnglish ? "Max tracked folders" : "最多跟踪目录数";
         ClearDirCacheButton.Content = Ui.IsEnglish ? "Delete all caches" : "删除全部缓存";
         DeleteLogsButton.Content = Ui.IsEnglish ? "Delete logs" : "删除日志";
+        ResetViewButton.Content = Ui.IsEnglish ? "Reset folder view states" : "重置文件夹视图状态";
         CachesHintText.Text = Ui.T("CacheDirectoryHint")
             + (Ui.IsEnglish
                 ? "\n\nCache durations take effect within ~30 seconds; reopening Explorer is not required."
@@ -494,6 +495,61 @@ public partial class AppSettingsWindow : Window
             text += (Ui.IsEnglish ? ", STILL LOCKED: " : "，仍被占用：") + string.Join(", ", stuck.Take(4))
                   + (stuck.Count > 4 ? " +" + (stuck.Count - 4) : string.Empty);
         return text;
+    }
+
+    /// <summary>重置易远传各文件夹的视图状态（视图模式 / 列 / 分组）。</summary>
+    private void OnResetViewBags(object sender, RoutedEventArgs e)
+    {
+        int nodes = ResetErfViewBags();
+        string body = nodes < 0
+            ? (Ui.IsEnglish ? "Cannot open the shell bag registry key." : "打不开注册表里的 shell bag 位置。")
+            : Ui.IsEnglish
+                ? $"Removed {nodes} Explorer view-state entries for ERF folders.\nClose the remote folder windows and open them again."
+                : $"已清掉 {nodes} 处易远传文件夹的视图状态（Explorer 的 BagMRU/Bags）。\n关掉那些远程文件夹窗口再重新打开即可回到默认视图。";
+        ShowResult(Ui.IsEnglish ? "Reset folder views" : "重置文件夹视图", body);
+    }
+
+    /// <summary>删掉 Explorer 为**我们这一棵命名空间**存的视图状态。
+    /// 为什么必须做这件事：IFolderViewSettings::GetViewMode 只在"该文件夹没有 bag"时才被问，
+    /// 一旦某次建视图赶上了数据未到位（冷目录/空列表那一刻），那份降级状态就被钉住，
+    /// 之后每次打开都按它恢复 —— 用户报的"初次打开、没改过视图却被固定成非详细信息视图"
+    /// 与 "(未指定)" 分组都是这个来源。范围严格限定在我们的 CLSID 子树，不碰本地文件夹。</summary>
+    private static int ResetErfViewBags()
+    {
+        const string ErfClsid = "{c816ce0e-728c-4fc9-98e5-d0b35b384597}";
+        try
+        {
+            using var shell = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell", writable: true);
+            using var bagMru = shell?.OpenSubKey("BagMRU", writable: true);
+            using var bags = shell?.OpenSubKey("Bags", writable: true);
+            if (bagMru is null) return -1;
+
+            var bagIds = new List<string>();
+            foreach (var top in bagMru.GetSubKeyNames())
+            {
+                using var node = bagMru.OpenSubKey(top);
+                if (node is null) continue;
+                var path = node.GetValue("Path") as string ?? string.Empty;
+                if (!path.Contains(ErfClsid, StringComparison.OrdinalIgnoreCase)) continue;
+                CollectBagIds(node, bagIds);
+                bagMru.DeleteSubKeyTree(top, throwOnMissingSubKey: false);
+            }
+            if (bags is not null)
+                foreach (var id in bagIds.Distinct())
+                    bags.DeleteSubKeyTree(id, throwOnMissingSubKey: false);
+            return bagIds.Count;
+        }
+        catch { return -1; }
+    }
+
+    private static void CollectBagIds(Microsoft.Win32.RegistryKey key, List<string> into)
+    {
+        if (key.GetValue("BagID") is int id) into.Add(id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        foreach (var child in key.GetSubKeyNames())
+        {
+            using var sub = key.OpenSubKey(child);
+            if (sub is not null) CollectBagIds(sub, into);
+        }
     }
 
     private void ShowResult(string title, string body) =>

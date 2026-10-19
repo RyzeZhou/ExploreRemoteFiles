@@ -80,9 +80,14 @@ inline FILE *OpenSharedLogFile(const wchar_t *path, bool truncate = false)
                            NULL, truncate ? CREATE_ALWAYS : OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
-    int fd = _open_osfhandle((intptr_t)h, _O_APPEND | _O_TEXT);
+    int fd = _open_osfhandle((intptr_t)h, _O_APPEND);
     if (fd < 0) { CloseHandle(h); return NULL; }
-    FILE *f = _fdopen(fd, truncate ? "w, ccs=UTF-8" : "a, ccs=UTF-8");
+    // 必须显式把 fd 设成 _O_U8TEXT：`ccs=UTF-8` 只有 _wfsopen/_wsopen 认，
+    // 换成 CreateFileW + _fdopen 之后它被**静默忽略**，宽字符就按 "C" locale 转换，
+    // 结果是每行从第一个中文字符处被截断（2026-10-19 实测：主日志 20 万行里含中文的行 = 0，
+    // [VIEW]/[BAG]/[ENUM] 全只剩标签 —— 等于把这几轮的探针全废了）。
+    _setmode(fd, _O_U8TEXT);
+    FILE *f = _fdopen(fd, truncate ? "w" : "a");
     if (!f) { _close(fd); return NULL; }
     if (!truncate) fseek(f, 0, SEEK_END);
     return f;
