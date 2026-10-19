@@ -1895,10 +1895,27 @@ try
                     {
                         // 本 SDK 里这套能力叫 SetViewModeAndIconSize（IFolderView 上没有 SetViewMode）；
                         // 图标尺寸传 -1 = 不改。分组仍由 GetGroupByProperty 回答"无"来管。
-                        FOLDERLOGICALVIEWMODE m = ReadDefaultViewMode();
-                        HRESULT hrView = pv2->SetViewModeAndIconSize((FOLDERVIEWMODE)m, -1);
-                        ErfProbeLog(L"[VIEW] 已主动设视图 mode=%d hr=0x%08X path='%s'",
-                                    (int)m, hrView, m_szRemotePath);
+                        // FLVM_（逻辑，IFolderViewSettings 用的）与 FVM_（物理，SetViewModeAndIconSize
+                        // 用的）**编号完全不同**：FLVM_DETAILS=1 而 FVM_ICON=1、FVM_DETAILS=4。
+                        // 直接把 FLVM 当 FVM 传，结果就是"所有目录变成图标视图"（2026-10-19 实测）。
+                        // 这套 SDK 里没有 IFolderView2::SetLogicalViewMode，只能显式映射。
+                        // 按**名字**映射，不用数组：这套 SDK 里 FLVM 的实际顺序是
+                        // DETAILS=1, TILES=2, ICONS=3, LIST=4, CONTENT=5（我第一版按
+                        // ICONS=2/LIST=3/TILES=4 猜着写表，正好又错一次）。
+                        FOLDERLOGICALVIEWMODE lm = ReadDefaultViewMode();
+                        FOLDERVIEWMODE fm;
+                        switch (lm)
+                        {
+                            case FLVM_TILES:   fm = FVM_TILE;     break;
+                            case FLVM_ICONS:   fm = FVM_ICON;     break;
+                            case FLVM_LIST:    fm = FVM_LIST;     break;
+                            case FLVM_CONTENT: fm = FVM_CONTENT;  break;
+                            case FLVM_DETAILS:
+                            default:           fm = FVM_DETAILS;  break;
+                        }
+                        HRESULT hrView = pv2->SetViewModeAndIconSize(fm, -1);   // -1 = 不改图标尺寸
+                        ErfProbeLog(L"[VIEW] 已主动设视图 logical=%d -> physical=%d hr=0x%08X path='%s'",
+                                    (int)lm, (int)fm, hrView, m_szRemotePath);
                         pv2->Release();
                     }
                 }
