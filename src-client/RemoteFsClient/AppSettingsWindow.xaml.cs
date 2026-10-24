@@ -126,7 +126,10 @@ public partial class AppSettingsWindow : Window
         Title = Ui.T("ApplicationSettingsTitle");
         NavGeneral.Content = Ui.IsEnglish ? "General" : "通用";
         NavCaches.Content = Ui.IsEnglish ? "Caches & editor" : "缓存与编辑器";
-        NavDownload.Content = Ui.IsEnglish ? "Downloads" : "下载";
+        // 2026-10-24 用户反馈：这页原来叫「下载」，让人以为上传没有并发控制 —— 实际
+        // 两个并发旋钮（站点任务数/批量文件数）同时管上传与下载（SiteGate 五条传输
+        // 路径都过、BatchFileRunner 在上传/下载两棵树都用），改名为「传输」如实表达。
+        NavDownload.Content = Ui.IsEnglish ? "Transfers" : "传输";
         NavAssoc.Content = Ui.IsEnglish ? "File association" : "文件关联";
         NavWsl.Content = Ui.IsEnglish ? "WSL tuning" : "WSL 优化";
         WslHintText.Text = Ui.IsEnglish
@@ -215,18 +218,18 @@ public partial class AppSettingsWindow : Window
         TicketModeCheck.Content = Ui.IsEnglish
             ? "Ctrl+C creates a transfer ticket (.erfdl) instead of copying the files"
             : "Ctrl+C 只产出一张「传输票据」(.erfdl)，不复制文件本体";
-        TransfersPerSiteLabel.Text = Ui.IsEnglish ? "Transfers per site (1-16)" : "每站点并发任务数（1-16）";
-        FilesPerBatchLabel.Text = Ui.IsEnglish ? "Files per batch (1-32)" : "批量内并发文件数（1-32）";
+        TransfersPerSiteLabel.Text = Ui.IsEnglish ? "Transfers per site (upload & download, 1-16)" : "每站点并发任务数（上传与下载共用，1-16）";
+        FilesPerBatchLabel.Text = Ui.IsEnglish ? "Files per batch (folder-tree upload & download, 1-32)" : "批量内并发文件数（整目录上传/下载，1-32）";
         ConcurrencyHintText.Text = Ui.IsEnglish
-            ? "Two independent limits. 'Transfers per site' caps how many separate jobs run at once "
-              + "(one job = one file or one whole folder tree). 'Files per batch' caps how many files "
+            ? "Two independent limits, governing uploads AND downloads alike. 'Transfers per site' caps how many separate "
+              + "jobs run at once (one job = one file or one whole folder tree). 'Files per batch' caps how many files "
               + "inside one tree transfer in parallel — raise it when a single connection can't saturate "
               + "the link, but too high can hit the server's per-user session limit.\n\n"
               + "1 disables that level of concurrency (serial). Changes take effect for newly started "
               + "transfers; running ones keep their current budget."
-            : "这是两个独立的限制：「每站点并发任务数」限制同时进行的任务数（一个任务 = 一个文件或一整棵目录树）；"
-              + "「批量内并发文件数」限制一棵树里同时传几份文件 —— 单连接跑不满带宽时调大它，但调太高可能撞上"
-              + "服务器的单用户会话数上限。\n\n"
+            : "这是两个独立的限制，**同时管上传与下载**：「每站点并发任务数」限制同时进行的任务数"
+              + "（一个任务 = 一个文件或一整棵目录树）；「批量内并发文件数」限制一棵树里同时传几份文件 —— "
+              + "单连接跑不满带宽时调大它，但调太高可能撞上服务器的单用户会话数上限。\n\n"
               + "填 1 即关闭该层并发（串行）。改动对**新发起**的传输生效，正在跑的传输保持原预算不变。";
         TicketModeHint.Text = Ui.IsEnglish
             ? "Remote\u2192local: Ctrl+C in a remote folder puts a small .erfdl file on the clipboard. Paste it anywhere, move it where you want the data to land, then double-click it \u2014 the download starts into the ticket's own folder. The ticket carries only an id; the file list and paths stay in the local database."

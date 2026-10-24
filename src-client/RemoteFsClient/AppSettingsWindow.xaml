@@ -108,7 +108,7 @@
                            Foreground="#666" Margin="0,18,0,0" VerticalAlignment="Top"/>
             </Grid>
 
-            <!-- 下载 -->
+            <!-- 传输（下载目录/票据 + 并发旋钮——旋钮同时管上传与下载，内部名保留 NavDownload） -->
             <Grid x:Name="SectionDownload" Visibility="Collapsed">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>

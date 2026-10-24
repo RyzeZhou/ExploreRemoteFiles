@@ -1687,6 +1687,12 @@ static DWORD WINAPI DownloadJobProc(LPVOID p)
             ErfMessageBoxW(NULL, ExplorerText(L"error.open_failed", L"打开失败。", L"Open failed."), ExplorerText(L"dialog.remote", L"远程操作", L"Remote"), MB_OK | MB_ICONERROR);
             DeleteFileW(j->local.c_str());
         }
+        // 双击"直接打开"也要挂回写监视（2026-10-24 用户复报：所有站点双击打开→
+        // 编辑→保存后从不回传）。此前只有右键"编辑"（kind=2）才监视 —— 双击下载的
+        // FileCache 副本被改后没人管，改动永远留在临时目录里。关联程序只是查看器时
+        // 监视自然超时（30 分钟）后清理，与编辑路径同一生命周期。
+        else if (!StartEditWatch(j->site.c_str(), j->remote.c_str(), j->local.c_str(), FALSE, NULL))
+            ErfMessageBoxW(NULL, ExplorerText(L"error.edit_watch_failed", L"已打开文件，但无法启动自动上传监视。", L"The file was created and opened, but automatic upload monitoring could not start."), ExplorerText(L"dialog.remote", L"远程操作", L"Remote"), MB_OK | MB_ICONWARNING);
     }
     else if (j->kind == 2)
     {
@@ -4159,7 +4165,7 @@ class CFolderViewImplBgMenu : public IContextMenu, public IObjectWithSite
 {
 public:
     CFolderViewImplBgMenu(IContextMenu *pDef, PCIDLIST_ABSOLUTE pidlFolder, int level)
-        : ref(1), m_pDefault(pDef), m_site(NULL), m_lastFirst(0), m_defaultCount(0), m_hasTerminalItem(FALSE), m_nLevel(level)
+        : ref(1), m_pDefault(pDef), m_site(NULL), m_lastFirst(0), m_defaultCount(0), m_hasTerminalItem(FALSE), m_hasUncItem(FALSE), m_nLevel(level)
     {
         if (m_pDefault) m_pDefault->AddRef();   // keep the default menu alive
         m_pidl = pidlFolder ? ILCloneFull(pidlFolder) : NULL;
@@ -4222,6 +4228,26 @@ public:
             // Provider only yields selection-scoped commands), so the folder
             // context menu is the reliable launcher.
             BG_INSERT(ExplorerText(L"menu.transfer_queue", L"传输队列", L"Transfer queue"));
+
+            // 「复制当前目录 UNC」：wsl 站点专属，与条目菜单的「复制 UNC 路径」同开关
+            // （WslCopyUncMenu）同判定。2026-10-24 用户复报"目录右键没有复制UNC"——
+            // 条目菜单对目录本就有该项，缺的是背景菜单（目录内空白处右键）这一面。
+            // 构造不出合法 UNC（站点根 PIDL 解析异常）就不插入，避免点了没反应。
+            {
+                WCHAR uSite[64] = {}, uFolder[512] = {}, uUnc[900] = {};
+                if (m_pidl) {
+                    PidlSite(m_pidl, uSite, ARRAYSIZE(uSite));
+                    BOOL absRoot = PidlPath(m_pidl, uFolder, ARRAYSIZE(uFolder));
+                    ApplySiteStartPath(uSite, uFolder, ARRAYSIZE(uFolder), absRoot);
+                }
+                const FTPSITE *us = FtpSiteFind(uSite);
+                if (us && _wcsicmp(us->type, L"wsl") == 0 && ErfWslSetting(L"WslCopyUncMenu", 1) &&
+                    ErfWslUncPath(uSite, uFolder, uUnc, ARRAYSIZE(uUnc)))
+                {
+                    BG_INSERT(ExplorerText(L"menu.copy_current_unc", L"复制当前目录 UNC", L"Copy current folder UNC"));
+                    m_hasUncItem = TRUE;
+                }
+            }
 
             // 「在此打开终端」：只对 SSH 站点（SFTP/SCP）出现。判定必须与
             // InvokeCommand 完全一致，否则菜单项与派发会错位。
@@ -4353,16 +4379,29 @@ public:
                 ShellExecuteW(ci->hwnd, NULL, GetClientPath(), L"--transfers", NULL, SW_SHOWNORMAL);
             break;
         default:
-            // 「在此打开终端」只在 SSH 站点插入（m_hasTerminalItem 与 QueryContextMenu 同判据），
-            // 因此自定义命令的偏移要随之移动一位。
-            if (m_hasTerminalItem && k == 7)
+            // k=7 起是条件插入项：先「复制当前目录 UNC」（wsl 专属），后「在此打开终端」
+            // （仅 SSH 站点）。两项各自按 m_hasUncItem / m_hasTerminalItem 判定偏移 ——
+            // 插入与派发必须用同一组判据，否则菜单项与动作错位。
+            if (m_hasUncItem && k == 7)
+            {
+                WCHAR uUnc[900] = {};
+                if (ErfWslUncPath(site, folder, uUnc, ARRAYSIZE(uUnc)))
+                {
+                    ProbeLog(L"[UNC] 背景菜单复制当前目录 site='%s' folder='%s' -> '%s'", site, folder, uUnc);
+                    CopyTextToClipboard(ci->hwnd, uUnc);
+                }
+                break;
+            }
+            const UINT kTerminal = 7 + (m_hasUncItem ? 1 : 0);
+            if (m_hasTerminalItem && k == kTerminal)
             {
                 FTPSITE ts = {};
                 if (FindSiteByName(site, &ts))
                     LaunchTerminalForSite(ci->hwnd, ts, folder, ReadTerminalForSite(ts));
                 break;
             }
-            BgCustomCommand(ci->hwnd, site, folder, (int)k - (m_hasTerminalItem ? 8 : 7));
+            BgCustomCommand(ci->hwnd, site, folder,
+                            (int)k - (int)(kTerminal + (m_hasTerminalItem ? 1 : 0)));
             break;
         }
         return S_OK;
@@ -4436,6 +4475,7 @@ private:
     UINT m_lastFirst;
     UINT m_defaultCount;
     BOOL m_hasTerminalItem = FALSE;   // level>=1 时是否插入了「在此打开终端」（派发偏移要用同一判据）
+    BOOL m_hasUncItem = FALSE;        // level>=1 时是否插入了「复制当前目录 UNC」（wsl 专属，同上）
     int m_nLevel;
 };
 

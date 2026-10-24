@@ -1120,8 +1120,29 @@ inline sqlite3 *FtpDb()
         s_state = -1;
         WCHAR dir[MAX_PATH] = {}, file[MAX_PATH] = {};
         if (FtpMetadataCacheDirectory(dir, ARRAYSIZE(dir)) &&
-            SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\erf-cache.db", dir)))
+            SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\erf-cache.db", dir)))
         {
+            // 历史路径修正：这里曾写成 L"%s\erf-cache.db" —— \e 是无效转义，MSVC 按
+            // 'e' 处理丢掉分隔符，库一直落在 "<缓存目录>erf-cache.db"（父目录里、名字
+            // 拼坏）。首次以正确路径打开时把旧库（连同 WAL/SHM 伴生文件）整体搬过来，
+            // 保住里面的 dir_cache 快照与 tickets 记录；搬不动（被旧版本占用）就用新库，
+            // 旧文件留作垃圾，无害。
+            {
+                WCHAR oldDb[MAX_PATH] = {}, oldWal[MAX_PATH] = {}, oldShm[MAX_PATH] = {};
+                WCHAR newWal[MAX_PATH] = {}, newShm[MAX_PATH] = {};
+                if (SUCCEEDED(StringCchPrintfW(oldDb, ARRAYSIZE(oldDb), L"%serf-cache.db", dir)) &&
+                    SUCCEEDED(StringCchPrintfW(oldWal, ARRAYSIZE(oldWal), L"%serf-cache.db-wal", dir)) &&
+                    SUCCEEDED(StringCchPrintfW(oldShm, ARRAYSIZE(oldShm), L"%serf-cache.db-shm", dir)) &&
+                    SUCCEEDED(StringCchPrintfW(newWal, ARRAYSIZE(newWal), L"%s\\erf-cache.db-wal", dir)) &&
+                    SUCCEEDED(StringCchPrintfW(newShm, ARRAYSIZE(newShm), L"%s\\erf-cache.db-shm", dir)) &&
+                    PathFileExistsW(oldDb) && !PathFileExistsW(file))
+                {
+                    MoveFileW(oldWal, newWal);
+                    MoveFileW(oldShm, newShm);
+                    if (MoveFileW(oldDb, file))
+                        ProbeLog(L"[DB] 迁移旧缓存库：'%s' -> '%s'", oldDb, file);
+                }
+            }
             std::string path = FtpUtf8(file);
             sqlite3 *db = NULL;
             if (path.size() &&
@@ -2083,22 +2104,28 @@ inline BOOL FtpFetchLiveListing(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> 
 // stat 全路径，从不要求祖先可读。桥接不在时退化成一次 CLI stat（同格式）。
 inline BOOL FtpStatProbe(PCWSTR site, PCWSTR fullPath, FTPENTRY *out)
 {
-    // 这条走的是 shell 的解析路径（ParseDisplayName），**必须便宜且有界**：
+    // 这条走的是 shell 的解析路径（ParseDisplayName），必须便宜且有界：
     //   * 不起 CLI 子进程（一次 CLI = 一次全新登录，秒级，正是"每个目录转 3 秒"的量级）；
-    //   * 桥接超时压到 1.2 秒；
     //   * 每个进程 30 秒内最多问 12 次 —— 问不到就退回原来的"报找不到"，
     //     因为这只该在"父目录确实不可列"的地址栏直达场景里兜一次底。
+    // 读超时 5s（原 1.2s）：这是**用户在地址栏敲路径**的场景——一次一条、值得等。
+    // 实测远程站点冷会话（SSH 握手 2-5s）或服务端 STAT 排在慢 LIST 后面（_providerGate）
+    // 都会吃满 1.2s，兜底等于虚设（用户实测 /mnt/sdb1 711 直达仍报 0x80070002）。
     static volatile LONG s_budget = 0;
     static volatile ULONGLONG s_window = 0;
     ULONGLONG now = GetTickCount64();
     if (now - s_window > 30000) { s_window = now; s_budget = 0; }
     if (InterlockedIncrement(&s_budget) > 12)
     {
-        ProbeLog(L"[STAT] 限流跳过 site='%s' path='%s'（30 秒内已问过 6 次）", site, fullPath);
+        ProbeLog(L"[STAT] 限流跳过 site='%s' path='%s'（30 秒内已问过 12 次）", site, fullPath);
         return FALSE;
     }
     std::string text;
-    if (!FtpBridgeStat(site, fullPath, text)) return FALSE;
+    if (!FtpBridgeStat(site, fullPath, text, 5000))
+    {
+        ProbeLog(L"[STAT] 桥接 stat 失败或超时 site='%s' path='%s'", site ? site : L"", fullPath ? fullPath : L"/");
+        return FALSE;
+    }
     std::vector<FTPENTRY> items;
     if (!FtpParseBridgeItems(site, fullPath, text, items) || items.empty()) return FALSE;
     if (out) *out = items.front();
