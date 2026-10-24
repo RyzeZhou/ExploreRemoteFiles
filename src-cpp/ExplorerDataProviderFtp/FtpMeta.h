@@ -1109,15 +1109,17 @@ inline SRWLOCK &FtpDbLock() { static SRWLOCK lock = SRWLOCK_INIT; return lock; }
 // PRAGMA、每次都要新建/关闭 WAL 与 SHM，列目录和滚动都走这条路 → 用户实测每个环节都明显变慢。
 // 正确分工是：占用问题交给"库文件不该被当作要删的对象"（设置里清空缓存改成 DELETE 表内容，
 // 见服务侧 CACHE-CLEAR），日志则用 FILE_SHARE_DELETE 打开所以随时可删（见 ProbeLog.h）。
+// 状态放在访问器里（而不是 FtpDb 函数内局部 static）：epoch 释放钩子（见
+// FtpCacheReleaseForEpoch）需要从函数外关掉长连接并复位状态。
+inline sqlite3 *&FtpDbSlot() { static sqlite3 *v = NULL; return v; }
+inline LONG &FtpDbStateSlot() { static LONG v = 0; return v; }
 inline sqlite3 *FtpDb()
 {
-    static sqlite3 *s_db = NULL;
-    static LONG s_state = 0;                 // 0=未尝试 1=可用 -1=失败（失败只试一次，别每次重试）
-    if (s_state != 0) return (s_state == 1) ? s_db : NULL;
+    if (FtpDbStateSlot() != 0) return (FtpDbStateSlot() == 1) ? FtpDbSlot() : NULL;
     AcquireSRWLockExclusive(&FtpDbLock());
-    if (s_state == 0)
+    if (FtpDbStateSlot() == 0)
     {
-        s_state = -1;
+        FtpDbStateSlot() = -1;
         WCHAR dir[MAX_PATH] = {}, file[MAX_PATH] = {};
         if (FtpMetadataCacheDirectory(dir, ARRAYSIZE(dir)) &&
             SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\erf-cache.db", dir)))
@@ -1167,7 +1169,7 @@ inline sqlite3 *FtpDb()
                 char *err = NULL;
                 if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
                 {
-                    s_db = db; s_state = 1;
+                    FtpDbSlot() = db; FtpDbStateSlot() = 1;
                     FtpLegacyCacheSweep();
                 }
                 else
@@ -1185,7 +1187,7 @@ inline sqlite3 *FtpDb()
         }
     }
     ReleaseSRWLockExclusive(&FtpDbLock());
-    return (s_state == 1) ? s_db : NULL;
+    return (FtpDbStateSlot() == 1) ? FtpDbSlot() : NULL;
 }
 
 // maxAgeMs = 0 表示不限年龄；>0 且超龄时返回 FALSE，但**绝不删行**（见上面
@@ -1293,6 +1295,33 @@ inline void FtpCacheClear()
     // done' never). The bridge LIST cache TTL is only 1s, so a missed clear
     // self-heals on the next refresh; freshness is not worth a hang.
 }
+
+// ── 缓存 epoch 的 DLL 侧（配套 ProbeLog.h 的 ErfCacheEpochTick）────────────
+// 设置里「清空目录缓存」＝ 服务侧 CACHE-CLEAR 清表内容（本就无需删文件）+ 客户端
+// BumpCacheEpoch 把注册表 CacheEpoch 加一。本进程在枚举活动点看到变化走到这里：
+// 清内存列表缓存 + 关 sqlite 长连接（下次 FtpDb() 惰性重开）。**不**为了删表而重开库
+// —— 表内容服务侧已 DELETE 过。此前这套机制三个环节（客户端 bump / DLL tick / 钩子
+// 注册）在 10-17 前后的重构里全部断线，加上 DLL 一直用着拼错路径的另一个库文件，
+// 两件事叠加成了用户实测的「清缓存必须关 explorer、上解锁软件才能删」。
+inline void FtpCacheReleaseForEpoch()
+{
+    AcquireSRWLockExclusive(&FtpCacheLock());
+    FtpCacheEntries().clear();
+    ReleaseSRWLockExclusive(&FtpCacheLock());
+    AcquireSRWLockExclusive(&FtpDbLock());
+    if (FtpDbStateSlot() == 1 && FtpDbSlot())
+    {
+        sqlite3_close_v2(FtpDbSlot());
+        FtpDbSlot() = NULL;
+        FtpDbStateSlot() = 0;   // 复位为"未尝试"：下次 FtpDb() 惰性重开
+    }
+    ReleaseSRWLockExclusive(&FtpDbLock());
+    ProbeLog(L"[CACHE] epoch：内存列表缓存已清、sqlite 长连接已关（下次使用重开）");
+}
+// 注册（幂等：每个包含本头的翻译单元各写一次同一个函数指针）。静态初始化发生在
+// DLL 加载时，之后任何活动点上的 ErfCacheEpochTick 都能拿到钩子。
+namespace { struct FtpEpochHookRegistrar { FtpEpochHookRegistrar() { ErfCacheReleaseHook() = FtpCacheReleaseForEpoch; } }; }
+static FtpEpochHookRegistrar g_FtpEpochHookRegistrar;
 
 // Post-mutation refresh, WinSCP-style (2026-09-03): PREFETCH the fresh listing
 // into the metadata cache on a worker thread FIRST, then ask the shell to

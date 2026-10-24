@@ -445,6 +445,17 @@ public partial class AppSettingsWindow : Window
             ? "Metadata cache: tables emptied (the .db file itself is kept on purpose)"
             : "元数据缓存：已清空表内容（.db 文件按设计保留，不去删它）");
 
+        // epoch 通知：explorer 里的 DLL 在下一个枚举活动点（≤2 秒限流）清掉内存缓存并
+        // 关闭 sqlite 长连接 —— "清了还显示旧数据 / 文件被占用删不掉"两个体验问题都
+        // 靠这一步收尾。此前这枚 bump 从来没人调（机制三环节断线，见 ERF-2026-10-24-02）。
+        if (listingOk)
+        {
+            BumpCacheEpoch();
+            lines.Add(Ui.IsEnglish
+                ? "Open Explorer windows will drop their in-memory caches within ~2 seconds; no restart needed."
+                : "已通知所有资源管理器窗口（约 2 秒内生效，无需重启/关窗口）。");
+        }
+
         ShowResult(Ui.IsEnglish ? "Caches deleted" : "删除缓存", string.Join("\n", lines));
     }
 

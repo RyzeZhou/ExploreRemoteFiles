@@ -1073,6 +1073,10 @@ try
     if (!ppenumIDList) return E_POINTER;
     *ppenumIDList = NULL;
     ProbeLog(L"[ENUM] level=%d site='%s' path='%s' flags=0x%X", m_nLevel, m_szSiteName, m_szRemotePath, grfFlags);
+    // 缓存 epoch 检查（内部 2 秒限流，只读一个注册表 DWORD）：设置里「清空目录缓存」
+    // 后，每个 explorer 进程在下一个枚举活动点丢掉内存缓存并关掉 sqlite 长连接 ——
+    // 这是"清缓存不用关 explorer"的 DLL 侧半边（另一边是服务侧 CACHE-CLEAR 清表内容）。
+    ErfCacheEpochTick();
     const ULONGLONG tEnum = GetTickCount64();
 
     // For remote folder children (level >= 1) NEVER block the shell UI thread
