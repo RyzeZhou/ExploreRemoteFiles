@@ -60,7 +60,11 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
             _xferClient = CreateClient();
             _xferClient.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
-            _xferClient.OperationTimeout = TimeSpan.FromSeconds(15);
+            // 传输连接的逐操作超时可配置（默认 300s）：NAS 侧中途停顿 >15s 不能让大文件
+            // 下载直接失败（2026-11-28 修复 502MB "Operation has timed out"）。
+            // 元数据连接 _client 仍保持 15s，浏览/Stat 该快速失败时就快速失败。
+            _xferClient.OperationTimeout = TimeSpan.FromSeconds(
+                _config.SftpTransferTimeoutSeconds ?? 300);
             _xferClient.Connect();
             Utils.ShellLog.Write($"SFTP xfer connected: {DisplayName}");
         }

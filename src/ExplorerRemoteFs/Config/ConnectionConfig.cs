@@ -62,6 +62,15 @@ public sealed class ConnectionConfig
     /// </summary>
     public int? ServerUtcOffsetMinutes { get; set; }
 
+    /// <summary>
+    /// SFTP 传输连接（上传/下载专用）的逐操作超时秒数；null = 用默认 300 秒。
+    /// 2026-11-28 修复：原先写死 15s，NAS 侧中途停顿超过 15s 即报
+    /// "Operation has timed out"（502MB 大文件在 ~44s 处必失败，而 219MB/5.3s 正常）。
+    /// 元数据连接仍用 15s 快速失败，不影响浏览；此值只放宽长传输的逐读等待。
+    /// 语义是"等待单个 SFTP 响应的上限"，不是整个传输的总时限——正常传输速度不受影响。
+    /// </summary>
+    public int? SftpTransferTimeoutSeconds { get; set; }
+
     public int EffectivePort => Port ?? (IsSshType ? 22 : 21);
 
     /// <summary>基于 SSH 的协议（sftp* / erf）：默认端口 22，具备 SSH shell 通道。</summary>

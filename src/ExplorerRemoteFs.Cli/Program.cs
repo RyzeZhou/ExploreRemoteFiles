@@ -19,6 +19,17 @@ try { Console.InputEncoding = new System.Text.UTF8Encoding(false); } catch { }
 var argv = Environment.GetCommandLineArgs().Skip(1).ToArray();
 if (argv.Length == 0) { PrintUsage(); return; }
 
+// 2026-11-28（任务板 TASK-2026-11-17-01 方案 A）：CLI 接受 erfwrt: scheme 前缀，
+// 与 GUI 地址栏写法统一。背景：Git Bash / MSYS2 下裸写 /mnt/... 作独立参数会被
+// 改写成 Windows 本地路径（POSIX→Windows 路径转换），导致 list/get 读错位置；
+// 而 erfwrt:/mnt/... 不以单个 '/' 开头，天然免疫该转换。这里在进入命令分派前
+// 统一剥离前缀，一处覆盖 list/get/pipe/stat/dup 等所有远程路径参数。
+// 安全性：Windows 文件名禁止冒号，本地路径/站点名都不可能以 erfwrt: 开头，
+// 故全局扫描不会误伤本地路径参数（如 get 的 <local>）。
+for (int i = 0; i < argv.Length; i++)
+    if (argv[i].StartsWith("erfwrt:", StringComparison.OrdinalIgnoreCase))
+        argv[i] = argv[i]["erfwrt:".Length..];
+
 switch (argv[0].ToLowerInvariant())
 {
     case "list":
@@ -113,6 +124,10 @@ static void PrintUsage()
           chown <name> <path> <user[:group]>  Change owner/group (SFTP; - = keep)
           get <name> <remote> <local> Download remote file to local path
           dup <name> <from> <to>  Duplicate remote file (server-side copy)
+
+          Remote paths may use the erfwrt: prefix (e.g. erfwrt:/mnt/data/staging),
+          same as the GUI address bar. It is stripped internally and exists so
+          MSYS2/Git Bash does not rewrite bare /mnt/... into a Windows path.
         """);
 }
 
