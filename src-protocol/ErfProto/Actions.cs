@@ -125,6 +125,18 @@ public sealed record ActionView(
     [property: JsonPropertyName("state")] string State,
     [property: JsonPropertyName("code")] ushort? Code = null);
 
+/// <summary>RECONNECT（草案 §6.3）：带 resume token 摘要重连，服务端回整个会话账本实况。
+/// session_id 沿用旧会话——跨会话幂等锚点是临时文件名 .erf-part-&lt;session8&gt;-&lt;action8&gt;，
+/// 沿用同一 session_id 才能指向同一个临时文件（与 Rust erfproto-wire::action::ReconnectReq 同源）。</summary>
+public sealed record ReconnectReq(
+    [property: JsonPropertyName("session_id")] string SessionId,
+    [property: JsonPropertyName("entries")] ReconnectEntry[] Entries);
+
+public sealed record ReconnectEntry(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("action_id")] ulong ActionId,
+    [property: JsonPropertyName("temp_name")] string? TempName = null);
+
 public sealed record ResultPayload(
     [property: JsonPropertyName("action_id")] ulong ActionId,
     [property: JsonPropertyName("code")] ushort Code,
@@ -137,7 +149,11 @@ public sealed record ResultPayload(
     [property: JsonPropertyName("complete")] bool? Complete = null,
     [property: JsonPropertyName("issues")] string[]? Issues = null,
     [property: JsonPropertyName("view")] ActionView? View = null,
-    [property: JsonPropertyName("session_id")] string? SessionId = null)
+    [property: JsonPropertyName("session_id")] string? SessionId = null,
+    // RECONNECT 应答：账本里整个会话的动作实况（草案 §6.3，与 Rust ResultPayload.actions 对齐）。
+    [property: JsonPropertyName("actions")] ActionView[]? Actions = null,
+    // 账本未记但磁盘存在的孤儿临时名（供客户端决定认领 / SWEEP）。
+    [property: JsonPropertyName("orphan_temps")] string[]? OrphanTemps = null)
 {
     public bool IsOk => Code == (ushort)StatusCode.Ok;
 }

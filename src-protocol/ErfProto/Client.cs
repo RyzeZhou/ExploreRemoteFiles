@@ -75,6 +75,18 @@ public sealed class ErfProtoClient : IDisposable
     public Task<ResultPayload> WriteOpenAsync(WriteOpenReq req, CancellationToken ct = default)
         => CallAsync(FrameType.WriteOpen, req.ActionId, ProtoJson.ToBytes(req), ct);
 
+    /// <summary>重连握手（草案 §6.3）：新连接 HELLO 后带旧 session_id 发 RECONNECT，
+    /// 服务端回整个会话账本（actions=已收块位图+临时文件真实长度）。
+    /// 注意 agent 的 RECONNECT 应答走 RESULT 帧（不是独立的 RECONNECT_ACK 帧），action_id=0。
+    /// 成功后把 SessionId 换成挂回的旧会话——临时名锚点含旧 session8，换回来才能命中原临时文件。</summary>
+    public async Task<ResultPayload> ReconnectAsync(string oldSessionId, ReconnectEntry[] entries, CancellationToken ct = default)
+    {
+        var r = await CallAsync(FrameType.Reconnect, 0, ProtoJson.ToBytes(new ReconnectReq(oldSessionId, entries)), ct);
+        if (r.IsOk && r.SessionId is { Length: > 0 } && Ack is not null)
+            Ack = Ack with { SessionId = r.SessionId };   // HelloAck 是 record，改会话 id 供后续 WRITE_OPEN 锚点使用
+        return r;
+    }
+
     /// <summary>流式发 DATA（带 16 字节子头），不逐块等应答；错误在 WRITE_CLOSE 体现。</summary>
     public Task DataAsync(ulong actionId, DataHeader h, byte[] bytes, CancellationToken ct = default)
         => SendAsync(FrameType.Data, DataPayload.Encode(h, bytes), StreamId, ct);

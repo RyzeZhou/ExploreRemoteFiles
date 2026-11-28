@@ -171,29 +171,101 @@ public sealed class ErfFileSystem : IRemoteFileSystem, ITreeTransfer
     private void UploadLarge(ErfProtoClient client, string rel, string localPath, long size, ulong mtime, ulong aid,
                              Action<long, long>? progress, CancellationToken token, Action? waitWhilePaused)
     {
-        var open = client.WriteOpenAsync(new WriteOpenReq(aid, rel, (ulong)size, 420, mtime, new WriteFlags(true, false)), token)
-            .GetAwaiter().GetResult();
-        if (!open.IsOk) throw new IOException($"ERF WRITE_OPEN 失败 {rel}: [0x{open.Code:X4}] {open.Message}");
+        // 断点续传握手：WRITE_OPEN 幂等回 view（磁盘临时文件真实长度 + 已收块位图），
+        // 只需补发缺块。中途连接断/agent 重启时 RECONNECT 挂回旧账本，取最新 view 再续。
+        // 幂等锚点是临时名 .erf-part-<session8>-<action8>——RECONNECT 沿用旧 session_id 才命中同一文件。
+        const int MaxReconnects = 2;   // 连续中断上限，避免网络长期不可用时无限重连
+        int reconnects = 0;
+        var received = new HashSet<uint>();   // 服务端已落盘的块下标（来自 view）
 
+        // WRITE_OPEN 在重连后要重发（agent 的 do_data 明确要求 "重连后须重新 WRITE_OPEN"：
+        // 新连接没有该 action 的打开句柄）。幂等返回同一 view，不会重传已收块。
+        ResultPayload OpenWrite()
+        {
+            var r = client.WriteOpenAsync(new WriteOpenReq(aid, rel, (ulong)size, 420, mtime, new WriteFlags(true, false)), token)
+                .GetAwaiter().GetResult();
+            if (!r.IsOk) throw new IOException($"ERF WRITE_OPEN 失败 {rel}: [0x{r.Code:X4}] {r.Message}");
+            if (r.View is not null)
+            {
+                received.Clear();
+                foreach (var b in r.View.Received) received.Add(b);
+                Utils.ShellLog.Write($"[ERFPROTO] resume {rel} action={aid} temp_len={r.View.TempLen} blocks={received.Count}");
+            }
+            return r;
+        }
+
+        var open = OpenWrite();
         uint bs = client.Limits.BlockSize;
         using var fs = File.OpenRead(localPath);
         var buf = new byte[bs];
         ulong off = 0; uint idx = 0;
+
         while (off < (ulong)size)
         {
             token.ThrowIfCancellationRequested();
             waitWhilePaused?.Invoke();
             int n = fs.Read(buf, 0, (int)Math.Min(bs, (ulong)size - off));
             if (n <= 0) break;
-            var seg = buf[..n];
-            client.DataAsync(aid, new DataHeader(off, idx), seg, token).GetAwaiter().GetResult();
+
+            if (received.Contains(idx))
+            {
+                // 该块服务端已落盘且账本记着：跳过，不重发（重发也幂等但浪费带宽）。
+                off += (ulong)n; idx++;
+                progress?.Invoke((long)off, size);
+                continue;
+            }
+
+            try
+            {
+                client.DataAsync(aid, new DataHeader(off, idx), buf[..n], token).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && reconnects < MaxReconnects)
+            {
+                // 连接中断：挂回旧账本，拿服务端真实已收块，重建打开句柄后续发。
+                string oldSession = client.SessionId;
+                Utils.ShellLog.Write($"[ERFPROTO] upload interrupted {rel} action={aid}: {ex.Message}; reconnect #{reconnects + 1} session={oldSession}");
+                try
+                {
+                    var (newClient, ledger) = _mgr.ReconnectAfterInterrupt(oldSession);
+                    client = newClient;
+                    reconnects++;
+                    // 账本里若该 action 已收尾（committed/staged），无需再发——直接进校验。
+                    var view = ledger.Actions?.FirstOrDefault(v => v.ActionId == aid);
+                    if (view is not null && view.State is "committed" or "staged") break;
+                    OpenWrite();   // 重连后必须先重新 WRITE_OPEN 拿打开句柄
+                    // 从账本真实长度回退偏移：避免客户端以为发出去的块其实没落盘。
+                    ulong resumeLen = view?.TempLen ?? 0;
+                    idx = (uint)(resumeLen / bs);
+                    off = resumeLen;
+                    fs.Seek((long)off, SeekOrigin.Begin);
+                    progress?.Invoke((long)off, size);
+                    continue;
+                }
+                catch (Exception rex)
+                {
+                    throw new IOException($"ERF 上传重连失败 {rel}: {rex.Message}", rex);
+                }
+            }
             off += (ulong)n; idx++;
             progress?.Invoke((long)off, size);
         }
+
         fs.Seek(0, SeekOrigin.Begin);
         string hash = Hashing.Xxh3Hex(fs);
-        var close = client.WriteCloseAsync(aid, hash, (ulong)size, token).GetAwaiter().GetResult();
-        if (!close.IsOk) throw new IOException($"ERF 校验失败 {rel}: [0x{close.Code:X4}] {close.Message}");
+        try
+        {
+            var close = client.WriteCloseAsync(aid, hash, (ulong)size, token).GetAwaiter().GetResult();
+            if (!close.IsOk) throw new IOException($"ERF 校验失败 {rel}: [0x{close.Code:X4}] {close.Message}");
+        }
+        catch (IOException) when (reconnects < MaxReconnects)
+        {
+            // WRITE_CLOSE 也可能因连接断而失败：同样挂回旧账本重试一次。
+            string oldSession = client.SessionId;
+            var (newClient, _) = _mgr.ReconnectAfterInterrupt(oldSession);
+            client = newClient; reconnects++;
+            var close = client.WriteCloseAsync(aid, hash, (ulong)size, token).GetAwaiter().GetResult();
+            if (!close.IsOk) throw new IOException($"ERF 校验失败（重连后）{rel}: [0x{close.Code:X4}] {close.Message}");
+        }
     }
 
     private void EnsureParentDirs(ErfProtoClient client, string rel)

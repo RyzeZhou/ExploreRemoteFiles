@@ -154,6 +154,21 @@ impl Target for TcpTarget {
         self.read_result(r.action_id)
     }
 
+    /// RECONNECT（草案 §6.3）：新连接 HELLO 后带旧 session_id 挂回原会话账本。
+    /// agent 回的 actions 是账本实况（已收块位图 + 临时文件当前长度），客户端据此只补缺块。
+    /// 必须把本地 session_id 换成挂回的旧 id：后续 WRITE_OPEN/WRITE_CLOSE 要沿用同一 session
+    /// 才能命中旧账本动作，否则续传对账落空、临时名锚点也对不上（2026-11-28 补）。
+    fn reconnect(&mut self, r: &ReconnectReq) -> ResultPayload {
+        // agent 的 do_reconnect 回 action_id=0（不是请求字段），这里传 0 与之一致。
+        let out = self.call(types::RECONNECT, 0, &serde_json::to_vec(r).unwrap());
+        if out.code == status::OK {
+            if let Some(sid) = &out.session_id {
+                self.session_id = sid.clone();
+            }
+        }
+        out
+    }
+
     fn commit(&mut self, r: &CommitReq) -> ResultPayload {
         self.call(types::COMMIT, r.action_id, &serde_json::to_vec(r).unwrap())
     }

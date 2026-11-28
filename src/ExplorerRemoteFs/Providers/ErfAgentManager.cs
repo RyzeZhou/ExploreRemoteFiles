@@ -78,6 +78,29 @@ public sealed class ErfAgentManager : IDisposable
         }
     }
 
+    /// <summary>传输中断（agent 被 kill -9 / 网络断）后重建连接，并把新会话挂回旧账本继续续传。
+    /// 返回挂回后的 client 与账本实况；调用方据 actions 里的 temp_len/received 决定从哪个块续发。
+    /// 旧会话的临时文件锚点含旧 session8，必须 RECONNECT 沿用旧 session_id 才能命中原临时文件。</summary>
+    public (ErfProtoClient Client, ResultPayload Ledger) ReconnectAfterInterrupt(string oldSessionId)
+    {
+        // 旧连接已断：先清掉缓存的 client 与转发口，让 EnsureClient 走完整复用/重部署链重建。
+        // 不杀 agent 进程——账本与临时文件在远端磁盘上，重部署反而会丢锚点。
+        try { _client?.Dispose(); } catch { }
+        _client = null;
+        try { if (_forward is not null) { _forward.Stop(); _ssh?.RemoveForwardedPort(_forward); } } catch { }
+        _forward = null;
+
+        var client = EnsureClient();
+        // agent 刚重启会分配新 session_id；发 RECONNECT 把账本会话挂回旧的。
+        // entries 传空：agent 的 do_reconnect 回整个会话账本，不按 entries 过滤（草案 §6.3）。
+        var ledger = client.ReconnectAsync(oldSessionId, Array.Empty<ReconnectEntry>())
+            .GetAwaiter().GetResult();
+        if (!ledger.IsOk)
+            throw new IOException($"ERF 重连挂回旧账本失败: [0x{ledger.Code:X4}] {ledger.Message}");
+        Utils.ShellLog.Write($"[ERFPROTO] reconnect session {oldSessionId} -> {client.SessionId} actions={ledger.Actions?.Length ?? 0} orphans={ledger.OrphanTemps?.Length ?? 0}");
+        return (client, ledger);
+    }
+
     /// <summary>远端已有同版本 agent 在跑则经 pidfile/portfile 复用，返回 null 表示需要重新部署。</summary>
     private string? TryReuseAgent()
     {
