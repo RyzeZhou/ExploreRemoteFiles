@@ -8,12 +8,18 @@
 # —— 实测 2026-09-17 就踩了这个坑（ARP 指向 ExplorerRemoteFs-DiagCheck，默认目录还是旧 DLL）。
 # ASCII only。安装会终止 explorer 几秒（替换扩展 DLL），建议从终端里跑。
 param(
-    [string]$Setup = (Join-Path $PSScriptRoot '..\dist\Erf-0.1-Alpha-Setup.exe'),
+    [string]$Setup = '',
     [string]$OutDir = (Join-Path $PSScriptRoot '..\dist\diag'),
     [string]$TargetDir = "$env:LOCALAPPDATA\ExplorerRemoteFs",
     [switch]$Collect
 )
 $ErrorActionPreference = 'Continue'
+# Resolve the package name from AppVersion in erf.iss so a version bump never deploys a stale exe.
+if (-not $Setup) {
+    $appVer = ([regex]::Match((Get-Content (Join-Path $PSScriptRoot 'erf.iss') -Raw), '#define\s+AppVersion\s+"([^"]+)"')).Groups[1].Value
+    if (-not $appVer) { throw 'cannot parse AppVersion from erf.iss' }
+    $Setup = Join-Path $PSScriptRoot "..\dist\Erf-$appVer-Setup.exe"
+}
 $log = Join-Path $env:LOCALAPPDATA 'ExplorerRemoteFs\logs\remotefs-debug.log'
 
 function Test-DiagDll([string]$dir) {

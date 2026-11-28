@@ -58,6 +58,9 @@ public static class ProviderFactory
         // wsl：本机 WSL 混合站点（C1）—— Host 字段填发行版名，见 WslFileSystem 的说明
         if (config.Type.Equals("wsl", StringComparison.OrdinalIgnoreCase))
             return new WslFileSystem(config);
+        // erf：ERF-Proto 混合站点——浏览走 SFTP，上传走协议（agent 经 SSH 部署）
+        if (config.Type.Equals("erf", StringComparison.OrdinalIgnoreCase))
+            return new ErfFileSystem(config);
         return config.Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
             ? new SftpFileSystem(config)
             : new FtpFileSystem(config);

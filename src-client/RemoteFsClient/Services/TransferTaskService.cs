@@ -42,6 +42,9 @@ public sealed class TransferTask : INotifyPropertyChanged
     /// 暂停会让 Shell 的复制停滞（Explorer 会显示忙碌光标），只能等待或取消。
     /// 我们自己的传输路径（菜单下载 / 复制到… / 上传）可以真暂停。</summary>
     public bool CanPause { get; init; } = true;
+    /// <summary>目录/批量任务的进度单位是**文件数**而非字节（服务侧 FETCHDIR/PUTDIR 按文件计数上报）。
+    /// 置真后「已传输/速度」按文件口径显示（K=千文件、文件/s），不再误格式化成 KB/字节/s。</summary>
+    public bool ProgressInFiles { get; set; }
     /// <summary>CLI process performing the transfer (0 when unknown). Cancel kills it.</summary>
     public int Pid { get; init; }
 
@@ -115,10 +118,15 @@ public sealed class TransferTask : INotifyPropertyChanged
 
     public string ProgressText => Direction == "delete"
         ? (_total > 0 ? $"{_done} / {_total}" : $"{_done}") + (Ui.IsEnglish ? " items" : " 项")
-        : (_total > 0 ? $"{Format(_done)} / {Format(_total)}" : Format(_done));
+        : ProgressInFiles
+            ? (_total > 0 ? $"{FormatCount(_done)} / {FormatCount(_total)}" : FormatCount(_done))
+              + (Ui.IsEnglish ? " files" : " 个文件")
+            : (_total > 0 ? $"{Format(_done)} / {Format(_total)}" : Format(_done));
 
     public string SpeedText => _status == "running" && _speed > 1
-        ? (Direction == "delete" ? $"{_speed:0}/s" : Format((long)_speed) + "/s") : "";
+        ? (Direction == "delete" ? $"{_speed:0}/s"
+            : ProgressInFiles ? (Ui.IsEnglish ? $"{_speed:0} files/s" : $"{_speed:0} 文件/s")
+            : Format((long)_speed) + "/s") : "";
 
     public string StatusText => _status switch
     {
@@ -173,6 +181,10 @@ public sealed class TransferTask : INotifyPropertyChanged
     /// <summary>传输大小/速度的显示同样走统一口径（与列、属性页、CLI 一致）。</summary>
     internal static string Format(long bytes)
         => ExplorerRemoteFs.Utils.SizeFormat.Format(bytes, AppSettings.CurrentSizeMode);
+
+    /// <summary>文件数口径：K=千文件（1000 进制，与字节 KB 的 1024 区分）。小于 1000 直接给整数。</summary>
+    internal static string FormatCount(long n)
+        => n < 1000 ? n.ToString() : $"{n / 1000.0:0.#} K";
 }
 
 /// <summary>

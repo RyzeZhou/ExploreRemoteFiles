@@ -1,0 +1,13 @@
+[package]
+name = "erfproto-transfer"
+version = "0.1.0"
+edition = "2021"
+description = "ERF-Proto 统一传输引擎：动作帧执行 + 小文件组帧 + 大文件块位图 + 暂停调速"
+
+[dependencies]
+erfproto-wire = { path = "../erfproto-wire" }
+erfproto-state = { path = "../erfproto-state" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 纯 Rust xxh3。不用 blake3 默认特性：其 SIMD 实现需要 C/asm 工具链，本机没有。
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

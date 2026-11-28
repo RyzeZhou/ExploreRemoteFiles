@@ -1150,8 +1150,9 @@ public:
     }
 
     void ExpandInto(std::vector<Item> &out, BOOL &cold, const Item &dir, CFolderFetch *fetch, BOOL cacheOnly,
-                    UINT &dirs, UINT &coldDirs)
+                    UINT &dirs, UINT &coldDirs, int depth = 0)
     {
+        if (depth > 64) return;                  // 深度上限：防任何意外环/超深树栈溢出
         if (out.size() >= kMaxItems) return;     // capped, but still a valid tree
         Item it = dir;
         it.fetch = fetch;
@@ -1186,7 +1187,16 @@ public:
             it2.mtime = kids[k].dwMtime;
             it2.isFolder = kids[k].fIsFolder;
             it2.fetch = fetch;       // inherit the folder's fetch context
-            ExpandInto(out, cold, it2, fetch, cacheOnly, dirs, coldDirs);
+            // 符号链接（哪怕指向目录）绝不递归展开：node_modules/.pnpm 用符号链接互指成环，
+            // 跟随会无限递归→栈溢出（2026-11-15 实测「无法创建新的堆栈防护页面」）。
+            // 链接按叶子项保留（isFolder 置 FALSE），不进入其目标树;复制语义后续卡再定。
+            if (kids[k].fIsSymlink)
+            {
+                it2.isFolder = FALSE;
+                out.push_back(it2);
+                continue;
+            }
+            ExpandInto(out, cold, it2, fetch, cacheOnly, dirs, coldDirs, depth + 1);
         }
     }
 

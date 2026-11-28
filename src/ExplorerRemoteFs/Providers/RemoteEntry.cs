@@ -9,6 +9,9 @@ public sealed class RemoteEntry
     public required string Path { get; init; }
     public bool IsDirectory { get; init; }
     public bool IsSymlink { get; init; }
+    /// <summary>符号链接且**目标不存在**（断链/悬空）。跟随 stat 失败时置真。
+    /// 断链没有内容可下载，扫描清单应跳过（计跳过而非失败），否则整单被记 fail。</summary>
+    public bool SymlinkDangling { get; init; }
     public bool IsFile => !IsDirectory;
 
     /// <summary>POSIX 模式字符串，如 "drwxr-xr-x"；服务器不支持时为空。</summary>

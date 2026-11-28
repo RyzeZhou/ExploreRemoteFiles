@@ -7,10 +7,16 @@
 # Run it detached: the installer kills explorer.exe on purpose (the shell extension DLL stays
 # mapped otherwise), which can take the calling console down with it.  ASCII only.
 param(
-    [string]$Setup = (Join-Path $PSScriptRoot '..\dist\Erf-0.1-Alpha-Setup.exe'),
+    [string]$Setup = '',
     [string]$LogFile = (Join-Path $PSScriptRoot 'install-default.log')
 )
 $ErrorActionPreference = 'Continue'
+# Resolve the package name from AppVersion in erf.iss so a version bump never installs a stale exe.
+if (-not $Setup) {
+    $appVer = ([regex]::Match((Get-Content (Join-Path $PSScriptRoot 'erf.iss') -Raw), '#define\s+AppVersion\s+"([^"]+)"')).Groups[1].Value
+    if (-not $appVer) { throw 'cannot parse AppVersion from erf.iss' }
+    $Setup = Join-Path $PSScriptRoot "..\dist\Erf-$appVer-Setup.exe"
+}
 Set-Content -LiteralPath $LogFile -Value ("### install-default " + (Get-Date -Format 'HH:mm:ss')) -Encoding UTF8
 function Log([string]$t) { Add-Content -LiteralPath $LogFile -Value $t -Encoding UTF8 }
 function Wait-Proc($p) {

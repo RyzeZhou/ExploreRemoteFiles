@@ -8,7 +8,7 @@ namespace RemoteFsClient.Models;
 public sealed class SiteInfo
 {
     public string Name { get; set; } = "New Server";
-    public string Type { get; set; } = "sftp";          // sftp / ftp / ftps
+    public string Type { get; set; } = "sftp";          // sftp / ftp / ftps / erf
     public string Host { get; set; } = "localhost";
     public int? Port { get; set; }
     public string Username { get; set; } = "";
@@ -36,13 +36,14 @@ public sealed class SiteInfo
     /// </summary>
     public string? ColumnOrder { get; set; }
 
-    /// <summary>本站点是否具备 SSH 通道（只有 SFTP/SCP 才有 shell 可用）。</summary>
+    /// <summary>本站点是否具备 SSH 通道（SFTP/SCP/ERF 才有 shell 可用）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsSshCapable => Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
-                             || Type.StartsWith("scp", StringComparison.OrdinalIgnoreCase);
+                             || Type.StartsWith("scp", StringComparison.OrdinalIgnoreCase)
+                             || Type.Equals("erf", StringComparison.OrdinalIgnoreCase);
 
     [System.Text.Json.Serialization.JsonIgnore]
-    public int EffectivePort => Port ?? (Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase) ? 22 : 21);
+    public int EffectivePort => Port ?? (IsSshCapable ? 22 : 21);
 
     public override string ToString() => Name;
 }

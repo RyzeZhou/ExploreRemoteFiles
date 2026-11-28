@@ -21,6 +21,10 @@ public partial class MainWindow : Window
         InitializeComponent();
         SiteList.ItemsSource = _sites;
         ApplyLanguage();
+        // 版本标识：取程序集版本的 Major.Minor.Build（三段），与 csproj <Version> 单一真源。
+        // 修订号（第四段）由构建自动生成，不展示——用户要的是"细致版本"即三段号。
+        var v = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+        VersionText.Text = v is null ? "?" : $"v{v.Major}.{v.Minor}.{v.Build}";
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)

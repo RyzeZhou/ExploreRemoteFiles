@@ -66,6 +66,18 @@ switch (argv[0].ToLowerInvariant())
     case "getr":
         CmdGetR(argv);
         break;
+    case "listtree":
+        CmdListTree(argv);
+        break;
+    case "gettree":
+        CmdGetTree(argv);
+        break;
+    case "gettreei":
+        CmdGetTreeIntegrated(argv);
+        break;
+    case "readprobe":
+        CmdReadProbe(argv);
+        break;
     case "open":
         CmdOpen(argv);
         break;
@@ -467,6 +479,10 @@ static void ScanTree(IRemoteFileSystem fs, string remoteDir, string relDir,
             dirs.Add(rel);
             ScanTree(fs, e.Path, rel, files, dirs, depth + 1);
         }
+        else if (e.IsSymlink && e.SymlinkDangling)
+        {
+            // 断链无内容可下，跳过（不算失败），与 FETCHDIR 扫描同口径
+        }
         else if (e.IsFile)
         {
             files.Add((e.Path, rel, e.Size));
@@ -618,6 +634,88 @@ static void DownloadTracked(IRemoteFileSystem fs, string server, string remote, 
         ResumeStore.Mark("download", server, local, sourceSize, 0);
         throw;
     }
+}
+
+static void CmdListTree(string[] args)
+{
+    if (args.Length < 3) { Console.Error.WriteLine("listtree <name> <remote> [maxdepth]"); return; }
+    var conn = Find(args[1]);
+    if (!conn.Type.Equals("erf", StringComparison.OrdinalIgnoreCase))
+    { Console.Error.WriteLine("listtree 仅适用于 erf 站点"); Environment.Exit(2); }
+    string remote = args[2].TrimStart('/');
+    uint depth = args.Length > 3 && uint.TryParse(args[3], out var d) ? d : 0;
+    using var mgr = new ErfAgentManager(conn);
+    var client = mgr.EnsureClient();
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var (res, entries) = client.ListTreeAsync(remote, depth, 1).GetAwaiter().GetResult();
+    sw.Stop();
+    foreach (var e in entries)
+        Console.WriteLine($"{e.Path}\t{(e.IsDir ? 1 : 0)}\t{e.Size}\t{e.MtimeNs}\t{e.Mode}\t{(e.IsSymlink ? 1 : 0)}\t{(e.SymlinkDangling ? 1 : 0)}");
+    Console.Error.WriteLine($"LIST_TREE code=0x{res.Code:X4} complete={res.Complete} count={entries.Count} result.size={res.Size} issues={res.Issues?.Length ?? 0} wall={sw.Elapsed.TotalSeconds:F2}s");
+    foreach (var iss in res.Issues ?? Array.Empty<string>()) Console.Error.WriteLine("  issue: " + iss);
+    if (!res.IsOk) Environment.Exit(2);
+}
+
+static void CmdGetTree(string[] args)
+{
+    if (args.Length < 4) { Console.Error.WriteLine("gettree <name> <remote> <localdir>"); return; }
+    var conn = Find(args[1]);
+    if (!conn.Type.Equals("erf", StringComparison.OrdinalIgnoreCase))
+    { Console.Error.WriteLine("gettree 仅适用于 erf 站点"); Environment.Exit(2); }
+    string remote = args[2].TrimStart('/');
+    string localDir = args[3];
+    Directory.CreateDirectory(localDir);
+    using var mgr = new ErfAgentManager(conn);
+    var client = mgr.EnsureClient();
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var (lst, entries) = client.ListTreeAsync(remote, 0, 1).GetAwaiter().GetResult();
+    if (!lst.IsOk) { Console.Error.WriteLine($"LIST_TREE fail 0x{lst.Code:X4} {lst.Message}"); Environment.Exit(2); }
+    foreach (var e in entries.Where(e => e.IsDir))
+        Directory.CreateDirectory(Path.Combine(localDir, e.Path.Replace('/', Path.DirectorySeparatorChar)));
+    var files = entries.Where(e => !e.IsDir && !e.IsSymlink).Select(e => e.Path).ToArray();
+    var (res, failures, written, bytes) = client.BatchReadAsync(remote, files, localDir, 2).GetAwaiter().GetResult();
+    sw.Stop();
+    double dt = sw.Elapsed.TotalSeconds;
+    Console.Error.WriteLine($"GETTREE list={entries.Count} files={files.Length} written={written} bytes={bytes} failures={failures.Count} code=0x{res.Code:X4} complete={res.Complete} wall={dt:F2}s throughput={(bytes / 1e6) / dt:F1}MB/s");
+    foreach (var f in failures.Take(10)) Console.Error.WriteLine($"  fail {f.Path}: 0x{f.Code:X4} {f.Message}");
+    foreach (var iss in (res.Issues ?? Array.Empty<string>()).Take(10)) Console.Error.WriteLine("  issue: " + iss);
+    if (!res.IsOk || failures.Count > 0) Environment.Exit(2);
+}
+
+static void CmdGetTreeIntegrated(string[] args)
+{
+    if (args.Length < 4) { Console.Error.WriteLine("gettreei <name> <remote> <localdir>"); return; }
+    var conn = Find(args[1]);
+    using var fs = ProviderFactory.Create(conn);
+    fs.EnsureConnected();
+    if (fs is not ITreeTransfer tt) { Console.Error.WriteLine("gettreei 仅适用于 erf 站点"); Environment.Exit(2); return; }
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var (ok, fail) = tt.DownloadTree(args[2], args[3],
+        (d, t) => Console.Error.WriteLine($"  progress {d}/{t}"), default);
+    sw.Stop();
+    Console.Error.WriteLine($"GETTREEI ok={ok} fail={fail} wall={sw.Elapsed.TotalSeconds:F2}s");
+    if (fail > 0) Environment.Exit(2);
+}
+
+static void CmdReadProbe(string[] args)
+{
+    if (args.Length < 3) { Console.Error.WriteLine("readprobe <name> <remote>"); return; }
+    var conn = Find(args[1]);
+    using var mgr = new ErfAgentManager(conn);
+    var client = mgr.EnsureClient();
+    string tmp = Path.Combine(Path.GetTempPath(), "erf-readprobe-" + Guid.NewGuid().ToString("N"));
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    long got = 0;
+    using (var fs = File.Create(tmp))
+    {
+        var r = client.ReadAsync(args[2].TrimStart('/'), 0, fs, 1, d => got = d).GetAwaiter().GetResult();
+        if (!r.IsOk) { Console.Error.WriteLine($"READ fail 0x{r.Code:X4} {r.Message}"); Environment.Exit(2); }
+    }
+    sw.Stop();
+    string stats = client.StatsAsync().GetAwaiter().GetResult();
+    Console.Error.WriteLine($"READPROBE bytes={got} wall={sw.Elapsed.TotalSeconds:F2}s thr={(got / 1e6) / sw.Elapsed.TotalSeconds:F1}MB/s");
+    Console.Error.WriteLine("STATS " + stats);
+    try { File.Delete(tmp); } catch { }
 }
 
 static void CmdGet(string[] args)

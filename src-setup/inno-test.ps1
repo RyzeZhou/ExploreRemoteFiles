@@ -19,12 +19,16 @@
 # Phase 1c reproduces that parent chain by launching a .lnk through explorer.exe.
 # ASCII only (PowerShell 5.1 reads BOM-less files as ANSI).
 param(
-    [string]$Setup = (Join-Path $PSScriptRoot '..\dist\Erf-0.1-Alpha-Setup.exe'),
+    [string]$Setup = '',
     [string]$TestDir = "$env:LOCALAPPDATA\ExplorerRemoteFs-InnoTest",
     [string]$LogFile = (Join-Path $PSScriptRoot 'inno-test.log'),
     [switch]$WizardShots
 )
 $ErrorActionPreference = 'Continue'
+# Resolve package name and expected ARP version from AppVersion in erf.iss (never hardcode).
+$appVer = ([regex]::Match((Get-Content (Join-Path $PSScriptRoot 'erf.iss') -Raw), '#define\s+AppVersion\s+"([^"]+)"')).Groups[1].Value
+if (-not $appVer) { throw 'cannot parse AppVersion from erf.iss' }
+if (-not $Setup) { $Setup = Join-Path $PSScriptRoot "..\dist\Erf-$appVer-Setup.exe" }
 $fails = 0
 Set-Content -LiteralPath $LogFile -Value ("### inno-test " + (Get-Date -Format 'HH:mm:ss') + " setup=$Setup dir=$TestDir") -Encoding UTF8
 function Log([string]$t) { Add-Content -LiteralPath $LogFile -Value $t -Encoding UTF8 }
@@ -143,7 +147,7 @@ Check 'installed dll matches payload' ((Sha256 "$TestDir\ExplorerDataProviderFtp
 Check 'shell survived the install' ((ShellPid) -eq $shellBefore) ("pid now " + (ShellPid))
 
 Check 'ARP DisplayName' ($null -ne (RegValue $arp 'DisplayName')) (RegValue $arp 'DisplayName')
-Check 'ARP DisplayVersion' ((RegValue $arp 'DisplayVersion') -eq '0.1-Alpha') (RegValue $arp 'DisplayVersion')
+Check 'ARP DisplayVersion' ((RegValue $arp 'DisplayVersion') -eq $appVer) (RegValue $arp 'DisplayVersion')
 Check 'ARP InstallLocation' ((RegValue $arp 'InstallLocation') -like "$TestDir*") (RegValue $arp 'InstallLocation')
 Check 'ARP UninstallString' ((RegValue $arp 'UninstallString') -like "*unins000.exe*") (RegValue $arp 'UninstallString')
 Check 'ARP EstimatedSize' ($null -ne (RegValue $arp 'EstimatedSize')) (RegValue $arp 'EstimatedSize')

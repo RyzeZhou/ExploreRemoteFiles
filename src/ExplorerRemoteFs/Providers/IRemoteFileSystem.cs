@@ -98,3 +98,13 @@ public interface IRemoteFileSystem : IDisposable
     /// <summary>显示名（日志用）。</summary>
     string DisplayName { get; }
 }
+
+/// <summary>协议级整树下载能力（ERF-Proto：LIST_TREE 一次拉整树清单 + BATCH_READ 聚合推流，
+/// 省逐目录 List 往返与逐文件下载往返）。仅 erf 站点实现；其它 Provider 走通用的
+/// 逐目录 List + 逐文件 Download 路径。这是传输优化，不改变同步语义（哪些文件由清单决定）。</summary>
+public interface ITreeTransfer
+{
+    /// <summary>把远程目录树下载到 localDir。小文件聚合推流、大文件走块路径;
+    /// symlink 叶子化跳过、空目录保留。onProgress(已完成文件数, 总文件数)。返回 (成功, 失败)。</summary>
+    (int Ok, int Failed) DownloadTree(string remoteDir, string localDir, Action<int, int>? onProgress, CancellationToken token);
+}

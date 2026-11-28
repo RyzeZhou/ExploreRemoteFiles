@@ -1,0 +1,14 @@
+[package]
+name = "erfproto-sim"
+version = "0.1.0"
+edition = "2021"
+description = "ERF-Proto 统一引擎文件安全模拟沙箱（故障注入，驱动真引擎，Windows 本地可跑）"
+
+[[bin]]
+name = "erfproto-sim"
+path = "src/main.rs"
+
+[dependencies]
+erfproto-wire = { path = "../erfproto-wire" }
+erfproto-state = { path = "../erfproto-state" }
+erfproto-transfer = { path = "../erfproto-transfer" }

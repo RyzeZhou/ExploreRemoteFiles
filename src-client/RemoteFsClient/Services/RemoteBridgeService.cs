@@ -1064,6 +1064,7 @@ public sealed class RemoteBridgeService : IDisposable
                 int total = files.Count;
                 job.Done = 0; job.Total = total;
                 if (task is not null)
+                    task.ProgressInFiles = true;   // 目录任务：进度单位=文件数（K=千文件）
                     _transfers?.UpdateManagedTask(task, 0, total, Ui.IsEnglish ? $"0 / {total} files" : $"0 / {total} 个文件");
                 // 目录先建（浅→深）。CreateDirectory 对**已存在**的目标会报错（SFTP mkdir），
                 // 这里刻意吞掉：目标目录本来就可能已经存在，真问题留给随后的上传去暴露。
@@ -1174,18 +1175,37 @@ public sealed class RemoteBridgeService : IDisposable
             var downloadRoot = System.IO.Path.Combine(localRoot, folderName);
             task = _transfers?.BeginManagedTask("download", siteName, folderName, remote,
                 () => System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { cancellation.Cancel(); } catch { } }), batchId);
-            _transfers?.UpdateManagedTask(task!, 0, 0, Ui.IsEnglish ? "Scanning remote folder" : "正在扫描远程目录");
             using var fs = ProviderFactory.Create(connection);
             await Task.Run(() =>
             {
                 using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
                 cancellation.Token.ThrowIfCancellationRequested();
+                // 「扫描」状态拿到槽位后才显示：排队等槽位的任务不该误报「正在扫描远程目录」
+                // （2026-11-18 用户反馈：并发设 4 却看到约 10 个同时显示扫描）。
+                _transfers?.UpdateManagedTask(task!, 0, 0, Ui.IsEnglish ? "Scanning remote folder" : "正在扫描远程目录");
                 fs.EnsureConnected();
                 cancellation.Token.ThrowIfCancellationRequested();
+                if (fs is ITreeTransfer tt)
+                {
+                    // erf：LIST_TREE 一次拉整树 + BATCH_READ 聚合推流（大文件回落 READ），
+                    // 省逐目录 List 与逐文件下载往返。进度单位=文件数（K=千文件）。
+                    if (task is not null) task.ProgressInFiles = true;
+                    var (ok, fail) = tt.DownloadTree(remote, downloadRoot, (done, total) =>
+                    {
+                        job.Done = done; job.Total = total;
+                        if (task is not null)
+                            _transfers?.UpdateManagedTask(task, done, total,
+                                Ui.IsEnglish ? $"{done} / {total} files" : $"{done} / {total} 个文件");
+                    }, cancellation.Token);
+                    downloaded = ok; failed = fail;
+                }
+                else
+                {
                 var files = new List<(string Remote, string Local)>();
                 CollectRemoteFiles(fs, remote, downloadRoot, files, cancellation.Token);
                 int total = files.Count;
                 job.Done = 0; job.Total = total;
+                if (task is not null) task.ProgressInFiles = true;   // 目录任务：进度单位=文件数（K=千文件）
                 if (task is not null) _transfers?.UpdateManagedTask(task, 0, total,
                     Ui.IsEnglish ? $"0 / {total} files" : $"0 / {total} 个文件");
                 // 文件级并发：单流跑不满带宽（延迟/Nagle 限制），这是批量吞吐的主要
@@ -1224,6 +1244,7 @@ public sealed class RemoteBridgeService : IDisposable
                             Ui.IsEnglish ? $"{done} / {total} files" : $"{done} / {total} 个文件");
                 });
                 downloaded = dlOk.Value; failed = dlFail.Value;
+                }
             }, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (task is not null) _transfers?.CompleteManagedTask(task, failed == 0, failed == 0 ? null : $"{failed} file(s) failed");
@@ -1261,6 +1282,8 @@ public sealed class RemoteBridgeService : IDisposable
                 CollectRemoteFiles(fs, childRemote, childLocal, outFiles, token);
             else if (entry.IsDirectory)
                 System.IO.Directory.CreateDirectory(childLocal);   // 符号链接目录：建个空目录占位
+            else if (entry.IsSymlink && entry.SymlinkDangling)
+                ExplorerRemoteFs.Utils.ShellLog.Write($"fetchdir skip dangling symlink: {childRemote}");   // 断链无内容，跳过不算失败
             else
                 outFiles.Add((childRemote, childLocal));
         }

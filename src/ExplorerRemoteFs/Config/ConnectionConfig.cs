@@ -8,7 +8,7 @@ public sealed class ConnectionConfig
     /// <summary>显示名（出现在 Explorer 导航中）。</summary>
     public string Name { get; set; } = "New Server";
 
-    /// <summary>协议类型：sftp / ftp / ftps。</summary>
+    /// <summary>协议类型：sftp / ftp / ftps / erf（ERF-Proto，基于 SSH）。</summary>
     public string Type { get; set; } = "sftp";
 
     /// <summary>主机名或 IP。</summary>
@@ -62,5 +62,9 @@ public sealed class ConnectionConfig
     /// </summary>
     public int? ServerUtcOffsetMinutes { get; set; }
 
-    public int EffectivePort => Port ?? (Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase) ? 22 : 21);
+    public int EffectivePort => Port ?? (IsSshType ? 22 : 21);
+
+    /// <summary>基于 SSH 的协议（sftp* / erf）：默认端口 22，具备 SSH shell 通道。</summary>
+    public bool IsSshType => Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
+                             || Type.Equals("erf", StringComparison.OrdinalIgnoreCase);
 }

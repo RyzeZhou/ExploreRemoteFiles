@@ -1,6 +1,8 @@
 # Build outputs
 bin/
 obj/
+# Rust 构建产物：src-protocol/target 实测 777M / 3296 文件，绝不进仓库（Cargo.lock 保留，锁依赖版本用）
+target/
 publish/
 dist/
 *.obj

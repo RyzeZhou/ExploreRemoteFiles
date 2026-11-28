@@ -2,7 +2,7 @@
 ;  易远传 (Explorer Remote Files) —— Inno Setup 安装脚本
 ;
 ;  编译：  src-setup\build-inno.ps1        （内部就是 ISCC.exe erf.iss）
-;  产物：  dist\Erf-0.1-Beta-Setup.exe    （单文件、自包含，双击即经典向导）
+;  产物：  dist\Erf-0.2-Alpha-Setup.exe   （单文件、自包含，双击即经典向导；文件名随 AppVersion 变）
 ;
 ;  为什么是 Inno：这套"选择安装目录 → 下一步 → 安装 → 完成"的向导、升级/回滚、
 ;  "应用和功能"里的卸载项、静默安装（/VERYSILENT /DIR /LOG）、数字签名接入，
@@ -41,7 +41,7 @@
 
 #define AppName        "易远传 (Explorer Remote Files)"
 #define AppShortName   "易远传"
-#define AppVersion     "0.1-Beta"
+#define AppVersion     "0.2-Alpha"
 #define AppPublisher   "RyzeZhou"
 #define NsFolderClsid  "{{C816CE0E-728C-4FC9-98E5-D0B35B384597}"
 #define CtxClsid       "{{CB8F539D-3B97-4473-9E07-C8248C53248E}"
@@ -67,7 +67,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion=0.2.2.0
 DefaultDirName={localappdata}\ExplorerRemoteFs
 DefaultGroupName={#AppShortName}
 DisableProgramGroupPage=yes

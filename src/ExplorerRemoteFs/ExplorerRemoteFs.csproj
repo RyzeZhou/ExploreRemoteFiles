@@ -21,4 +21,16 @@
     <PackageReference Include="FluentFTP" Version="53.0.2" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\src-protocol\ErfProto\ErfProto.csproj" />
+  </ItemGroup>
+
+  <!-- ERF-Proto 服务端 agent（musl 静态 Linux 二进制），经 SSH 部署到远端。
+       构建前需先用 cargo 以 x86_64-unknown-linux-musl 目标 release 编译 erfproto-agent。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\src-protocol\target\x86_64-unknown-linux-musl\release\erf-xfer-agent"
+                      Link="agent\erf-xfer-agent"
+                      LogicalName="ExplorerRemoteFs.agent.erf-xfer-agent" />
+  </ItemGroup>
+
 </Project>

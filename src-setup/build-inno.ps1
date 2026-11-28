@@ -65,7 +65,11 @@ $code = $LASTEXITCODE
 $sw.Stop()
 if ($code -ne 0) { throw "Inno 编译失败（ISCC 退出码 $code）" }
 
-$out = Join-Path $OutputDir 'Erf-0.1-Alpha-Setup.exe'
+# Derive the output name from AppVersion in erf.iss (OutputBaseFilename=Erf-{#AppVersion}-Setup).
+# Hardcoding it here once drifted from the .iss and reported a stale package; keep them in sync.
+$appVer = ([regex]::Match((Get-Content $iss -Raw), '#define\s+AppVersion\s+"([^"]+)"')).Groups[1].Value
+if (-not $appVer) { throw 'cannot parse AppVersion from erf.iss' }
+$out = Join-Path $OutputDir "Erf-$appVer-Setup.exe"
 $size = if (Test-Path $out) { [math]::Round((Get-Item $out).Length / 1MB, 1) } else { 0 }
 Write-Output ("Inno build OK in " + $sw.Elapsed.TotalSeconds.ToString('0.0') + " s")
 Write-Output ("  $out  ($size MB)")

@@ -1,0 +1,14 @@
+[package]
+name = "erfproto-cli"
+version = "0.1.0"
+edition = "2021"
+description = "ERF-Proto 客户端 CLI：连 agent，走源目录生成动作流，用统一引擎上传"
+
+[[bin]]
+name = "erfproto-cli"
+path = "src/main.rs"
+
+[dependencies]
+erfproto-transfer = { path = "../erfproto-transfer" }
+erfproto-wire = { path = "../erfproto-wire" }
+erfproto-state = { path = "../erfproto-state" }

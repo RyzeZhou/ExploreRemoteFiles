@@ -10,7 +10,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>RemoteFsClient</AssemblyName>
     <RootNamespace>RemoteFsClient</RootNamespace>
-    <Version>0.1.0</Version>
+    <!-- 版本规则（2026-11-28 用户拍板）：每提交一次，第三位 +1。UI「设置」按钮右边的版本
+         号读的就是这里生成的程序集版本（Major.Minor.Build），不另设硬编码，改这一处即可。
+         安装包元数据版本见 src-setup/erf.iss 的 VersionInfoVersion，升级时同步。 -->
+    <Version>0.2.2</Version>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\ExplorerRemoteFs\ExplorerRemoteFs.csproj" />

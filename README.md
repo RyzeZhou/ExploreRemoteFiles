@@ -88,7 +88,7 @@
 ## 下载与安装
 
 到 [**Releases**](https://github.com/RyzeZhou/ExploreRemoteFiles/releases) 下载
-**`Erf-0.1-Alpha-Setup.exe`**（单文件、自包含，约 131 MB）。
+**`Erf-0.2-Alpha-Setup.exe`**（单文件、自包含，约 134 MB）。
 
 - 系统要求：**Windows 10 19045+ / Windows 11，64 位**
 - **只装当前用户**（默认 `%LOCALAPPDATA%\ExplorerRemoteFs`），不弹 UAC、不需要管理员

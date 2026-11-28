@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/erfproto-wire",
+    "crates/erfproto-state",
+    "crates/erfproto-transfer",
+    "crates/erfproto-agent",
+    "crates/erfproto-sim",
+    "crates/erfproto-cli",
+]

@@ -297,7 +297,9 @@ public partial class SiteEditWindow : Window
     private bool IsSftp()
     {
         var type = (CbType.SelectedItem as ComboBoxItem)?.Content as string ?? "sftp";
-        return type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase) || type.StartsWith("scp", StringComparison.OrdinalIgnoreCase);
+        return type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
+            || type.StartsWith("scp", StringComparison.OrdinalIgnoreCase)
+            || type.Equals("erf", StringComparison.OrdinalIgnoreCase);   // ERF-Proto 基于 SSH
     }
 
     private void OnTypeChanged(object sender, SelectionChangedEventArgs e)

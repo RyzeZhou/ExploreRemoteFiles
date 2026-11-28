@@ -10,6 +10,10 @@
             <Button x:Name="DeleteButton" Click="OnDelete" Padding="10,4" Margin="0,0,14,0"/>
             <Button x:Name="TestButton" Click="OnTest" Padding="10,4" Margin="0,0,6,0"/>
             <Button x:Name="SettingsButton" Click="OnSettings" Padding="10,4"/>
+            <!-- 版本标识（2026-11-28 用户要求）：读程序集版本 Major.Minor.Build，改 csproj <Version> 即可，
+                 不另设硬编码。每提交一次第三位 +1，由提交者同步 csproj 与 erf.iss。 -->
+            <TextBlock x:Name="VersionText" VerticalAlignment="Center" Margin="12,0,0,0"
+                       Foreground="#888" ToolTip="客户端版本（随每次提交递增）"/>
         </StackPanel>
 
         <StatusBar DockPanel.Dock="Bottom">

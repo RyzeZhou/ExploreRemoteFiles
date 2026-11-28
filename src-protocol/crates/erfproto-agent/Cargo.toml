@@ -1,0 +1,17 @@
+[package]
+name = "erfproto-agent"
+version = "0.1.0"
+edition = "2021"
+description = "ERF-Proto 服务端 agent：loopback 监听 + 握手 + 本地文件系统动作帧执行"
+
+[[bin]]
+name = "erf-xfer-agent"
+path = "src/main.rs"
+
+[dependencies]
+erfproto-wire = { path = "../erfproto-wire" }
+erfproto-state = { path = "../erfproto-state" }
+erfproto-transfer = { path = "../erfproto-transfer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"

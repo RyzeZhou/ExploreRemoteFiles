@@ -8,11 +8,23 @@ namespace ExplorerRemoteFs.Providers;
 
 /// <summary>
 /// SFTP Provider（基于 SSH.NET，MIT）。提供 POSIX 语义：mode / uid / gid / symlink。
+///
+/// 线程安全（2026-11-15 海量树复制崩溃修复）：SSH.NET 的 SftpClient **非线程安全**，
+/// 原来单连接被并发共打（getr 的 Parallel.ForEach / 并发 LIST）会损坏运行时状态
+/// （CLR 0x80131506 / native AV）。现拆成两条独立连接 + 各自的锁：
+///   · 元数据连接 _client  + _metaLock：List/Stat/改名/删除/权限等短操作;
+///   · 传输连接   _xferClient + _xferLock：Upload/Download/Copy 等长操作。
+/// 同类操作串行（不再共打一个 client），元数据与传输互不阻塞（不同连接），
+/// 每实例连接数有界（2），不再随并发膨胀成连接风暴。锁可重入（Monitor），
+/// 故公开方法与其内部 helper 嵌套加同一把锁不会死锁。
 /// </summary>
 public sealed class SftpFileSystem : IRemoteFileSystem
 {
     private readonly ConnectionConfig _config;
+    private readonly object _metaLock = new();
+    private readonly object _xferLock = new();
     private SftpClient? _client;
+    private SftpClient? _xferClient;
 
     public SftpFileSystem(ConnectionConfig config)
     {
@@ -23,15 +35,35 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public void EnsureConnected()
     {
-        if (_client is { IsConnected: true }) return;
+        lock (_metaLock)
+        {
+            if (_client is { IsConnected: true }) return;
 
-        _client?.Dispose();
+            _client?.Dispose();
 
-        _client = CreateClient();
-        _client.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
-        _client.OperationTimeout = TimeSpan.FromSeconds(15);
-        _client.Connect();
-        Utils.ShellLog.Write($"SFTP connected: {DisplayName}");
+            _client = CreateClient();
+            _client.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
+            _client.OperationTimeout = TimeSpan.FromSeconds(15);
+            _client.Connect();
+            Utils.ShellLog.Write($"SFTP connected: {DisplayName}");
+        }
+    }
+
+    /// <summary>传输专用连接：与元数据连接隔离，下载/上传期间不阻塞浏览。</summary>
+    private void EnsureXferConnected()
+    {
+        lock (_xferLock)
+        {
+            if (_xferClient is { IsConnected: true }) return;
+
+            _xferClient?.Dispose();
+
+            _xferClient = CreateClient();
+            _xferClient.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
+            _xferClient.OperationTimeout = TimeSpan.FromSeconds(15);
+            _xferClient.Connect();
+            Utils.ShellLog.Write($"SFTP xfer connected: {DisplayName}");
+        }
     }
 
     private SftpClient CreateClient()
@@ -47,60 +79,65 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public IReadOnlyList<RemoteEntry> List(string path)
     {
-        EnsureConnected();
-        if (_client is null) return Array.Empty<RemoteEntry>();
-
-        EnsureServerOffset();
-
-        var result = new List<RemoteEntry>();
-        IEnumerable<ISftpFile> files;
-        try
+        lock (_metaLock)
         {
-            files = _client.ListDirectory(path);
-        }
-        catch (SftpPathNotFoundException)
-        {
+            EnsureConnected();
+            if (_client is null) return Array.Empty<RemoteEntry>();
+
+            EnsureServerOffset();
+
+            var result = new List<RemoteEntry>();
+            IEnumerable<ISftpFile> files;
+            try
+            {
+                files = _client.ListDirectory(path);
+            }
+            catch (SftpPathNotFoundException)
+            {
+                return result;
+            }
+
+            foreach (var f in files)
+            {
+                if (f.Name is "." or "..") continue;
+
+                var isDir = f.IsDirectory;
+                bool isLink = f.IsSymbolicLink;
+                bool dangling = false;
+                if (isLink)
+                {
+                    // **链接的 isdir 来自链接自身的 lstat，永远是 false** —— 于是"链接到目录"
+                    // 在列里变成一个没有扩展名的普通文件：没有 SFGAO_FOLDER、类型走文件分支、
+                    // 图标按扩展名查（用户 2026-10-11 报的现象）。Explorer 与 WinSCP 的语义都是
+                    // **跟随目标**，所以这里对链接补一次 stat（SSH_FXP_STAT 跟随符号链接）。
+                    // 只有链接多这一趟往返，普通条目一次 LIST 就够。
+                    try { isDir = _client.GetAttributes(f.FullName).IsDirectory; }
+                    catch { dangling = true; /* 断链：保持"文件"，与 Windows 显示坏链接的口径一致 */ }
+                }
+                result.Add(new RemoteEntry
+                {
+                    Name = f.Name,
+                    Path = f.FullName,
+                    IsDirectory = isDir,
+                    IsSymlink = f.IsSymbolicLink,
+                    SymlinkDangling = dangling,
+                    Mode = FormatMode(f, isDir, f.IsSymbolicLink),
+                    // SSH.NET 只给数字 UserId/GroupId（协议本身就是这样），账户名要自己解析：
+                    // 读 /etc/passwd 与 /etc/group 建 uid/gid → 名字 的映射（带缓存），
+                    // 取不到名字就留空，由 OwnerDisplay 退回显示数字。
+                    Owner = LookupUser(f.UserId),
+                    Group = LookupGroup(f.GroupId),
+                    Uid = f.UserId >= 0 ? f.UserId : -1,
+                    Gid = f.GroupId >= 0 ? f.GroupId : -1,
+                    Size = f.Length,
+                    LastWriteTime = ToUtc(f.LastWriteTime),
+                    ServerUtcOffsetMinutes = ServerOffsetMinutes,
+                    SymlinkTarget = null
+                });
+            }
+
             return result;
         }
-
-        foreach (var f in files)
-        {
-            if (f.Name is "." or "..") continue;
-
-            var isDir = f.IsDirectory;
-            bool isLink = f.IsSymbolicLink;
-            if (isLink)
-            {
-                // **链接的 isdir 来自链接自身的 lstat，永远是 false** —— 于是"链接到目录"
-                // 在列里变成一个没有扩展名的普通文件：没有 SFGAO_FOLDER、类型走文件分支、
-                // 图标按扩展名查（用户 2026-10-11 报的现象）。Explorer 与 WinSCP 的语义都是
-                // **跟随目标**，所以这里对链接补一次 stat（SSH_FXP_STAT 跟随符号链接）。
-                // 只有链接多这一趟往返，普通条目一次 LIST 就够。
-                try { isDir = _client.GetAttributes(f.FullName).IsDirectory; }
-                catch { /* 断链：保持"文件"，与 Windows 显示坏链接的口径一致 */ }
-            }
-            result.Add(new RemoteEntry
-            {
-                Name = f.Name,
-                Path = f.FullName,
-                IsDirectory = isDir,
-                IsSymlink = f.IsSymbolicLink,
-                Mode = FormatMode(f, isDir, f.IsSymbolicLink),
-                // SSH.NET 只给数字 UserId/GroupId（协议本身就是这样），账户名要自己解析：
-                // 读 /etc/passwd 与 /etc/group 建 uid/gid → 名字 的映射（带缓存），
-                // 取不到名字就留空，由 OwnerDisplay 退回显示数字。
-                Owner = LookupUser(f.UserId),
-                Group = LookupGroup(f.GroupId),
-                Uid = f.UserId >= 0 ? f.UserId : -1,
-                Gid = f.GroupId >= 0 ? f.GroupId : -1,
-                Size = f.Length,
-                LastWriteTime = ToUtc(f.LastWriteTime),
-                ServerUtcOffsetMinutes = ServerOffsetMinutes,
-                SymlinkTarget = null
-            });
-        }
-
-        return result;
     }
 
     // 链接目标（readlink）：SSH.NET 2026.0.0.1 既没有 SftpClient.GetLink、SftpFile 也不暴露
@@ -128,12 +165,15 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     /// <inheritdoc />
     public int? ProbeServerUtcOffset()
     {
-        if (_config.ServerUtcOffsetMinutes.HasValue) return _config.ServerUtcOffsetMinutes;
-        if (_offsetProbed) return _serverOffset;
-        _offsetProbed = true;
-        _serverOffset = ProbeTimeZoneFile();
-        if (_serverOffset.HasValue) ServerOffsetStore.Persist(_config, _serverOffset.Value);
-        return _serverOffset;
+        lock (_metaLock)
+        {
+            if (_config.ServerUtcOffsetMinutes.HasValue) return _config.ServerUtcOffsetMinutes;
+            if (_offsetProbed) return _serverOffset;
+            _offsetProbed = true;
+            _serverOffset = ProbeTimeZoneFile();
+            if (_serverOffset.HasValue) ServerOffsetStore.Persist(_config, _serverOffset.Value);
+            return _serverOffset;
+        }
     }
 
     private void EnsureServerOffset() => ProbeServerUtcOffset();
@@ -242,44 +282,56 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public void Delete(string path)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        // **unlink 优先，失败才 rmdir** —— 这才是 Linux 的删除语义（不跟随符号链接）。
-        // 原来先 GetAttributes 判目录/文件，而那个调用是**跟随**语义（2026-10-11 实测：
-        // 链接指向目录时它返回 IsDirectory=true），于是删一个软链接会被送去
-        // SSH_FXP_RMDIR —— 轻则报 ENOTDIR 删不掉，重则语义完全跑偏。
-        // unlink 对"符号链接本身"永远是正确答案：删的是链接，不是目标。
-        // 真目录走 unlink 必然失败，落回 rmdir；空/非空由 rmdir 自己报错，不吞。
-        try { _client.DeleteFile(path); }
-        catch { _client.DeleteDirectory(path); }
-        Utils.ShellLog.Write($"SFTP deleted: {path}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            // **unlink 优先，失败才 rmdir** —— 这才是 Linux 的删除语义（不跟随符号链接）。
+            // 原来先 GetAttributes 判目录/文件，而那个调用是**跟随**语义（2026-10-11 实测：
+            // 链接指向目录时它返回 IsDirectory=true），于是删一个软链接会被送去
+            // SSH_FXP_RMDIR —— 轻则报 ENOTDIR 删不掉，重则语义完全跑偏。
+            // unlink 对"符号链接本身"永远是正确答案：删的是链接，不是目标。
+            // 真目录走 unlink 必然失败，落回 rmdir；空/非空由 rmdir 自己报错，不吞。
+            try { _client.DeleteFile(path); }
+            catch { _client.DeleteDirectory(path); }
+            Utils.ShellLog.Write($"SFTP deleted: {path}");
+        }
     }
 
     public void Rename(string from, string to)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        _client.RenameFile(from, to);
-        Utils.ShellLog.Write($"SFTP renamed: {from} -> {to}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            _client.RenameFile(from, to);
+            Utils.ShellLog.Write($"SFTP renamed: {from} -> {to}");
+        }
     }
 
     public void CreateDirectory(string path)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        _client.CreateDirectory(path);
-        Utils.ShellLog.Write($"SFTP mkdir: {path}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            _client.CreateDirectory(path);
+            Utils.ShellLog.Write($"SFTP mkdir: {path}");
+        }
     }
 
     public void CreateEmptyFile(string path)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        // CreateNew asks the SFTP server to reject an existing path.  This is
-        // intentionally not UploadFile: a new-file command must never
-        // truncate an existing remote document.
-        using var stream = _client.Open(path, FileMode.CreateNew, FileAccess.Write);
-        Utils.ShellLog.Write($"SFTP touch: {path}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            // CreateNew asks the SFTP server to reject an existing path.  This is
+            // intentionally not UploadFile: a new-file command must never
+            // truncate an existing remote document.
+            using var stream = _client.Open(path, FileMode.CreateNew, FileAccess.Write);
+            Utils.ShellLog.Write($"SFTP touch: {path}");
+        }
     }
 
     // SFTP 断点续传：resume=true 且本地已有比远端短的半截文件时走 DownloadResumed
@@ -287,31 +339,34 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     public void Download(string remotePath, string localPath, Action<long, long>? progress = null, bool resume = false,
                          CancellationToken token = default)
     {
-        token.ThrowIfCancellationRequested();
-        EnsureConnected();
-        if (_client is null) return;
-        long total = 0;
-        try { total = _client.GetAttributes(remotePath).Size; } catch { }
-
-        // 断点续传：只有在"本地已有半截文件"且"它比远端短"时才接上。
-        // 本地不比远端短（相等或更长）说明远端文件换过、或者上一轮其实写完了 —— 重下更安全。
-        // 注意 SFTP 与 FTP 的差别：FTP 靠 REST 让服务器从头跳到断点，SFTP 没有这个命令，
-        // 靠的是协议本身支持带偏移的随机读（SftpFileStream.Seek）。
-        long offset = 0;
-        if (resume)
+        lock (_xferLock)
         {
-            try { offset = new FileInfo(localPath).Length; } catch { }
-            if (offset >= total) offset = 0;
+            token.ThrowIfCancellationRequested();
+            EnsureXferConnected();
+            if (_xferClient is null) return;
+            long total = 0;
+            try { total = _xferClient.GetAttributes(remotePath).Size; } catch { }
+
+            // 断点续传：只有在"本地已有半截文件"且"它比远端短"时才接上。
+            // 本地不比远端短（相等或更长）说明远端文件换过、或者上一轮其实写完了 —— 重下更安全。
+            // 注意 SFTP 与 FTP 的差别：FTP 靠 REST 让服务器从头跳到断点，SFTP 没有这个命令，
+            // 靠的是协议本身支持带偏移的随机读（SftpFileStream.Seek）。
+            long offset = 0;
+            if (resume)
+            {
+                try { offset = new FileInfo(localPath).Length; } catch { }
+                if (offset >= total) offset = 0;
+            }
+
+            if (offset > 0)
+                DownloadResumed(remotePath, localPath, offset, total, progress, token);
+            else
+                DownloadFresh(remotePath, localPath, total, progress, token);
+
+            progress?.Invoke(new FileInfo(localPath).Length, new FileInfo(localPath).Length);
+            Utils.ShellLog.Write($"SFTP get: {remotePath} -> {localPath}" +
+                                 (offset > 0 ? $" (resumed at {offset})" : ""));
         }
-
-        if (offset > 0)
-            DownloadResumed(remotePath, localPath, offset, total, progress, token);
-        else
-            DownloadFresh(remotePath, localPath, total, progress, token);
-
-        progress?.Invoke(new FileInfo(localPath).Length, new FileInfo(localPath).Length);
-        Utils.ShellLog.Write($"SFTP get: {remotePath} -> {localPath}" +
-                             (offset > 0 ? $" (resumed at {offset})" : ""));
     }
 
     /// <summary>全量下载：交给 SSH.NET 自己的异步实现（这条路已经过实机验证）。</summary>
@@ -336,7 +391,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
             IProgress<DownloadFileProgressReport>? reporter = progress is null
                 ? null
                 : new SafeProgress<DownloadFileProgressReport>(r => progress((long)r.TotalBytesDownloaded, total));
-            _client!.DownloadFileAsync(remotePath, fs, reporter, token).GetAwaiter().GetResult();
+            _xferClient!.DownloadFileAsync(remotePath, fs, reporter, token).GetAwaiter().GetResult();
         }
         catch
         {
@@ -355,7 +410,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     private void DownloadResumed(string remotePath, string localPath, long offset, long total,
                                  Action<long, long>? progress, CancellationToken token)
     {
-        using var remote = _client!.OpenRead(remotePath);
+        using var remote = _xferClient!.OpenRead(remotePath);
         remote.Seek(offset, SeekOrigin.Begin);
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Write,
                                       FileShare.Read | FileShare.Write | FileShare.Delete);
@@ -381,66 +436,77 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     public void DownloadToStream(string remotePath, Stream output, Action<long, long>? progress = null,
                                  CancellationToken token = default)
     {
-        token.ThrowIfCancellationRequested();
-        EnsureConnected();
-        if (_client is null) return;
-        long total = 0;
-        try { total = _client.GetAttributes(remotePath).Size; } catch { }
-        IProgress<DownloadFileProgressReport>? reporter = progress is null
-            ? null
-            : new SafeProgress<DownloadFileProgressReport>(r => progress((long)r.TotalBytesDownloaded, total));
-        _client.DownloadFileAsync(remotePath, output, reporter, token).GetAwaiter().GetResult();
-        Utils.ShellLog.Write($"SFTP stream: {remotePath}");
+        lock (_xferLock)
+        {
+            token.ThrowIfCancellationRequested();
+            EnsureXferConnected();
+            if (_xferClient is null) return;
+            long total = 0;
+            try { total = _xferClient.GetAttributes(remotePath).Size; } catch { }
+            IProgress<DownloadFileProgressReport>? reporter = progress is null
+                ? null
+                : new SafeProgress<DownloadFileProgressReport>(r => progress((long)r.TotalBytesDownloaded, total));
+            _xferClient.DownloadFileAsync(remotePath, output, reporter, token).GetAwaiter().GetResult();
+            Utils.ShellLog.Write($"SFTP stream: {remotePath}");
+        }
     }
 
     public RemoteEntry? Stat(string path)
     {
-        EnsureConnected();
-        if (_client is null) return null;
-
-        SftpFileAttributes a;
-        try { a = _client.GetAttributes(path); }
-        catch (SftpPathNotFoundException) { return null; }
-
-        EnsureServerOffset();
-        bool isDir = a.IsDirectory;
-        bool isLink = a.IsSymbolicLink;
-        // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
-        if (isLink)
+        lock (_metaLock)
         {
-            try { isDir = _client.GetAttributes(path).IsDirectory; } catch { }
+            EnsureConnected();
+            if (_client is null) return null;
+
+            SftpFileAttributes a;
+            try { a = _client.GetAttributes(path); }
+            catch (SftpPathNotFoundException) { return null; }
+
+            EnsureServerOffset();
+            bool isDir = a.IsDirectory;
+            bool isLink = a.IsSymbolicLink;
+            bool dangling = false;
+            // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
+            if (isLink)
+            {
+                try { isDir = _client.GetAttributes(path).IsDirectory; } catch { dangling = true; }
+            }
+            string trimmed = path.TrimEnd('/');
+            int slash = trimmed.LastIndexOf('/');
+
+            return new RemoteEntry
+            {
+                Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
+                Path = path,
+                IsDirectory = isDir,
+                IsSymlink = isLink,
+                SymlinkDangling = dangling,
+                Mode = FormatMode(a, isDir, isLink),
+                Owner = LookupUser(a.UserId),
+                Group = LookupGroup(a.GroupId),
+                Uid = a.UserId,
+                Gid = a.GroupId,
+                Size = (long)a.Size,
+                // 与 List 走同一条归一：SSH.NET 的时间戳实测是"本地时间的字面值"，
+                // 这里若直接用会让同一条链路出现两种结果。
+                LastWriteTime = ToUtc(a.LastWriteTime),
+                ServerUtcOffsetMinutes = ServerOffsetMinutes,
+                SymlinkTarget = null
+            };
         }
-        string trimmed = path.TrimEnd('/');
-        int slash = trimmed.LastIndexOf('/');
-
-        return new RemoteEntry
-        {
-            Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
-            Path = path,
-            IsDirectory = isDir,
-            IsSymlink = isLink,
-            Mode = FormatMode(a, isDir, isLink),
-            Owner = LookupUser(a.UserId),
-            Group = LookupGroup(a.GroupId),
-            Uid = a.UserId,
-            Gid = a.GroupId,
-            Size = (long)a.Size,
-            // 与 List 走同一条归一：SSH.NET 的时间戳实测是"本地时间的字面值"，
-            // 这里若直接用会让同一条链路出现两种结果。
-            LastWriteTime = ToUtc(a.LastWriteTime),
-            ServerUtcOffsetMinutes = ServerOffsetMinutes,
-            SymlinkTarget = null
-        };
     }
 
     public void SetTimes(string path, DateTime utcLastWrite)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        var a = _client.GetAttributes(path);
-        a.LastWriteTimeUtc = utcLastWrite;
-        _client.SetAttributes(path, a);
-        Utils.ShellLog.Write($"SFTP settime: {path} = {utcLastWrite:O}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            var a = _client.GetAttributes(path);
+            a.LastWriteTimeUtc = utcLastWrite;
+            _client.SetAttributes(path, a);
+            Utils.ShellLog.Write($"SFTP settime: {path} = {utcLastWrite:O}");
+        }
     }
 
     /// <summary>与 FormatMode(ISftpFile,...) 同一套规则。两份重载存在的原因：
@@ -464,33 +530,36 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     public void Upload(string localPath, string remotePath, Action<long, long>? progress = null, bool resume = false,
                        CancellationToken token = default, Action? waitWhilePaused = null)
     {
-        token.ThrowIfCancellationRequested();
-        EnsureConnected();
-        if (_client is null) return;
+        lock (_xferLock)
+        {
+            token.ThrowIfCancellationRequested();
+            EnsureXferConnected();
+            if (_xferClient is null) return;
 
-        // 原子上传：先写 <name>.erf-part，成功后再改名成正式名。
-        // 为什么必须这样 —— 中断会留下一个**半截文件**；如果它就叫正式名，对端
-        // （尤其是同步扫描）会把它当成"完整的新版本"，那比直接失败更糟。
-        // 顺带：断点续传写在 .part 上语义也更自然 —— 半成品永远不叫正式名。
-        string partPath = remotePath + ".erf-part";
-        long resumedAt = 0;
-        try
-        {
-            resumedAt = UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
-            // 落地：SSH_FXP_RENAME 在多数服务器上**拒绝覆盖已存在的目标**，
-            // 所以先删再改名（中间有一瞬目标不存在，这是该协议下的常规做法）。
-            try { _client.DeleteFile(remotePath); } catch { /* 本来就不存在 */ }
-            _client.RenameFile(partPath, remotePath);
+            // 原子上传：先写 <name>.erf-part，成功后再改名成正式名。
+            // 为什么必须这样 —— 中断会留下一个**半截文件**；如果它就叫正式名，对端
+            // （尤其是同步扫描）会把它当成"完整的新版本"，那比直接失败更糟。
+            // 顺带：断点续传写在 .part 上语义也更自然 —— 半成品永远不叫正式名。
+            string partPath = remotePath + ".erf-part";
+            long resumedAt = 0;
+            try
+            {
+                resumedAt = UploadCore(localPath, partPath, progress, resume, token, waitWhilePaused);
+                // 落地：SSH_FXP_RENAME 在多数服务器上**拒绝覆盖已存在的目标**，
+                // 所以先删再改名（中间有一瞬目标不存在，这是该协议下的常规做法）。
+                try { _xferClient.DeleteFile(remotePath); } catch { /* 本来就不存在 */ }
+                _xferClient.RenameFile(partPath, remotePath);
+            }
+            catch
+            {
+                // **不删** .erf-part：那半截文件正是下次续传的依据（与 DownloadResumed 同一条理由）。
+                // 它不叫正式名，对端/同步扫描不会把它当成"完整的新版本"，原子上传的初衷仍然成立；
+                // 下次若是全量重传，FileMode.Create 会把它截断，不会串味。
+                throw;
+            }
+            Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}" +
+                                 (resumedAt > 0 ? $" (resumed at {resumedAt})" : ""));
         }
-        catch
-        {
-            // **不删** .erf-part：那半截文件正是下次续传的依据（与 DownloadResumed 同一条理由）。
-            // 它不叫正式名，对端/同步扫描不会把它当成"完整的新版本"，原子上传的初衷仍然成立；
-            // 下次若是全量重传，FileMode.Create 会把它截断，不会串味。
-            throw;
-        }
-        Utils.ShellLog.Write($"SFTP put: {localPath} -> {remotePath}" +
-                             (resumedAt > 0 ? $" (resumed at {resumedAt})" : ""));
     }
 
     /// <summary>上传，返回本次实际续传的字节数（0 = 全量）。</summary>
@@ -507,7 +576,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         long offset = 0;
         if (resume)
         {
-            try { offset = _client!.GetAttributes(remotePath)?.Size ?? 0; } catch { offset = 0; }
+            try { offset = _xferClient!.GetAttributes(remotePath)?.Size ?? 0; } catch { offset = 0; }
             if (offset <= 0 || offset >= total) offset = 0;
         }
         if (offset > 0)
@@ -523,7 +592,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         IProgress<UploadFileProgressReport>? reporter = progress is null
             ? null
             : new SafeProgress<UploadFileProgressReport>(r => progress((long)r.TotalBytesUploaded, total));
-        _client!.UploadFileAsync(fs, remotePath, true /* canOverride */, reporter, token)
+        _xferClient!.UploadFileAsync(fs, remotePath, true /* canOverride */, reporter, token)
                 .GetAwaiter().GetResult();
         progress?.Invoke(total, total);
         return 0;
@@ -534,7 +603,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                                Action<long, long>? progress, CancellationToken token, Action? waitWhilePaused)
     {
         // OpenOrCreate 而不是 Create —— Create 会截断远端文件，半截成果就白留了。
-        using var remote = _client!.Open(remotePath, FileMode.OpenOrCreate, FileAccess.Write);
+        using var remote = _xferClient!.Open(remotePath, FileMode.OpenOrCreate, FileAccess.Write);
         remote.Seek(offset, SeekOrigin.Begin);
         // 暂停闸门照旧挂在**输入流**上（进度回调里等会卡死会话消息线程，见 PausableReadStream）。
         using Stream fs = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused);
@@ -555,38 +624,44 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public void SetPermissions(string path, int mode)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        // mode 是八进制数值（如 0640 的数值 416）。SSH.NET 的 ChangePermissions 把
-        // 传入值按十进制 ToString 发给服务器（服务器按八进制解释），
-        // 所以这里必须还原为"八进制字符串的十进制形式"（640 → 传 640）。
-        short wire = (short)int.Parse(Convert.ToString(mode, 8));
-        _client.ChangePermissions(path, wire);
-        Utils.ShellLog.Write($"SFTP chmod: {path} = {Convert.ToString(mode, 8)}");
+        lock (_metaLock)
+        {
+            EnsureConnected();
+            if (_client is null) return;
+            // mode 是八进制数值（如 0640 的数值 416）。SSH.NET 的 ChangePermissions 把
+            // 传入值按十进制 ToString 发给服务器（服务器按八进制解释），
+            // 所以这里必须还原为"八进制字符串的十进制形式"（640 → 传 640）。
+            short wire = (short)int.Parse(Convert.ToString(mode, 8));
+            _client.ChangePermissions(path, wire);
+            Utils.ShellLog.Write($"SFTP chmod: {path} = {Convert.ToString(mode, 8)}");
+        }
     }
 
     public void SetOwner(string path, string? user, string? group)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        // SFTP 协议（SSH_FXP_SETSTAT）只能写数字 uid/gid，所以**名字必须自己解析**：
-        // 用 /etc/passwd、/etc/group 反查（与列里显示的 Owner/Group 用的是同一张缓存表）。
-        // 纯数字一律原样透传：root 可以指定一个在 passwd 里还没有名字的 ID。
-        var attrs = _client.GetAttributes(path)
-            ?? throw new InvalidOperationException($"No such file: {path}");
-        bool changed = false;
-        if (!string.IsNullOrEmpty(user))
+        lock (_metaLock)
         {
-            attrs.UserId = (int)ResolveOwnerId(user!, isUser: true);
-            changed = true;
+            EnsureConnected();
+            if (_client is null) return;
+            // SFTP 协议（SSH_FXP_SETSTAT）只能写数字 uid/gid，所以**名字必须自己解析**：
+            // 用 /etc/passwd、/etc/group 反查（与列里显示的 Owner/Group 用的是同一张缓存表）。
+            // 纯数字一律原样透传：root 可以指定一个在 passwd 里还没有名字的 ID。
+            var attrs = _client.GetAttributes(path)
+                ?? throw new InvalidOperationException($"No such file: {path}");
+            bool changed = false;
+            if (!string.IsNullOrEmpty(user))
+            {
+                attrs.UserId = (int)ResolveOwnerId(user!, isUser: true);
+                changed = true;
+            }
+            if (!string.IsNullOrEmpty(group))
+            {
+                attrs.GroupId = (int)ResolveOwnerId(group!, isUser: false);
+                changed = true;
+            }
+            if (changed) _client.SetAttributes(path, attrs);
+            Utils.ShellLog.Write($"SFTP chown: {path} user={user} group={group}");
         }
-        if (!string.IsNullOrEmpty(group))
-        {
-            attrs.GroupId = (int)ResolveOwnerId(group!, isUser: false);
-            changed = true;
-        }
-        if (changed) _client.SetAttributes(path, attrs);
-        Utils.ShellLog.Write($"SFTP chown: {path} user={user} group={group}");
     }
 
     /// <summary>
@@ -664,15 +739,18 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public void Copy(string from, string to)
     {
-        EnsureConnected();
-        if (_client is null) return;
-        // 先问服务器自己能不能 cp —— 同站点复制的字节根本不该过两趟网络。
-        if (ServerSideCopy(from, to)) return;
-        using var ms = new MemoryStream();
-        _client.DownloadFile(from, ms);
-        ms.Position = 0;
-        _client.UploadFile(ms, to);
-        Utils.ShellLog.Write($"SFTP dup: {from} -> {to}");
+        lock (_xferLock)
+        {
+            EnsureXferConnected();
+            if (_xferClient is null) return;
+            // 先问服务器自己能不能 cp —— 同站点复制的字节根本不该过两趟网络。
+            if (ServerSideCopy(from, to)) return;
+            using var ms = new MemoryStream();
+            _xferClient.DownloadFile(from, ms);
+            ms.Position = 0;
+            _xferClient.UploadFile(ms, to);
+            Utils.ShellLog.Write($"SFTP dup: {from} -> {to}");
+        }
     }
 
     /// <summary>POSIX shell 的单引号转义：整段包进 '…'，里面每个 ' 换成 '\''。
@@ -713,15 +791,17 @@ public sealed class SftpFileSystem : IRemoteFileSystem
 
     public void Dispose()
     {
-        try
+        lock (_metaLock)
         {
-            _client?.Disconnect();
+            try { _client?.Disconnect(); } catch { /* ignore */ }
+            _client?.Dispose();
+            _client = null;
         }
-        catch
+        lock (_xferLock)
         {
-            // ignore
+            try { _xferClient?.Disconnect(); } catch { /* ignore */ }
+            _xferClient?.Dispose();
+            _xferClient = null;
         }
-        _client?.Dispose();
-        _client = null;
     }
 }
