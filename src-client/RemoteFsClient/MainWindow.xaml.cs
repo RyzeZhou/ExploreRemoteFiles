@@ -57,6 +57,14 @@ public partial class MainWindow : Window
             TransferClearButton.Content = Ui.IsEnglish ? "Clear finished" : "清除已完成";
             TColActions.Header = Ui.IsEnglish ? "Actions" : "操作";
         }
+        // 诊断页文案（2026-11-30）：日志收集 + 导出 + 高可读性失败记录预览。
+        DiagnosticsTab.Header = Ui.IsEnglish ? "Diagnostics" : "诊断";
+        DiagnosticsHint.Text = Ui.IsEnglish
+            ? "Collect client and Explorer-extension logs into one zip for reporting. Remote agent logs (inside WSL) are not included."
+            : "一键收集客户端与 Explorer 扩展日志并打包导出，便于报问题。远端 agent 日志（WSL 内）不在包内，需从站点侧单独取。";
+        FailureLogLabel.Text = Ui.IsEnglish ? "Failure records (readable):" : "失败记录（高可读性）：";
+        RefreshDiagButton.Content = Ui.IsEnglish ? "Refresh" : "刷新";
+        ExportDiagButton.Content = Ui.IsEnglish ? "Export log bundle" : "导出诊断包";
         NameLabel.Text = Ui.T("Name"); ProtocolLabel.Text = Ui.T("Protocol"); HostPortLabel.Text = Ui.T("HostPort");
         UsernameLabel.Text = Ui.T("Username"); StartPathLabel.Text = Ui.T("StartPath"); PasswordLabel.Text = Ui.T("Password");
         WinScpSiteLabel.Text = Ui.T("WinScpSite"); TestResultGroup.Header = Ui.T("TestResult");
@@ -274,6 +282,59 @@ public partial class MainWindow : Window
         {
             string n = $"server-{i}";
             if (!_sites.Any(s => s.Name == n)) return n;
+        }
+    }
+
+    // ── 诊断页（2026-11-30）────────────────────────────────────────────────
+    // 刷新：把高可读性失败记录读进预览框；导出：弹保存对话框把全部日志打成 zip。
+    private void OnRefreshDiagnostics(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string text = DiagnosticLog.ReadAll();
+            FailureLogBox.Text = string.IsNullOrEmpty(text)
+                ? (Ui.IsEnglish ? "(no failure records yet)" : "（暂无失败记录）")
+                : text;
+            FailureLogBox.ScrollToEnd();
+            StatusText.Text = Ui.IsEnglish
+                ? $"Diagnostics refreshed · {DiagnosticExport.CollectSources().Count(s => s.Exists)} log source(s)"
+                : $"诊断已刷新 · {DiagnosticExport.CollectSources().Count(s => s.Exists)} 个日志源";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, Ui.IsEnglish ? "Error" : "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void OnExportDiagnostics(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = Ui.IsEnglish ? "Export diagnostic bundle" : "导出诊断包",
+                Filter = (Ui.IsEnglish ? "Zip archive" : "Zip 压缩包") + " (*.zip)|*.zip",
+                FileName = "erf-diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip",
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            };
+            if (dlg.ShowDialog() != true) return;
+            int count = DiagnosticExport.Export(dlg.FileName, out string? error);
+            if (count == 0 && error is not null)
+            {
+                MessageBox.Show((Ui.IsEnglish ? "Export failed: " : "导出失败：") + error,
+                    Ui.IsEnglish ? "Error" : "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            StatusText.Text = Ui.IsEnglish
+                ? $"Exported {count} log file(s) → {dlg.FileName}"
+                : $"已导出 {count} 个日志文件 → {dlg.FileName}";
+            MessageBox.Show((Ui.IsEnglish ? "Exported " : "已导出 ") + count +
+                (Ui.IsEnglish ? " log file(s).\n" : " 个日志文件。\n") + dlg.FileName,
+                Ui.IsEnglish ? "Done" : "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, Ui.IsEnglish ? "Error" : "错误", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 }

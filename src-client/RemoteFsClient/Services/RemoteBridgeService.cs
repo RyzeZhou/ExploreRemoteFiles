@@ -871,6 +871,10 @@ public sealed class RemoteBridgeService : IDisposable
             if (task is not null) _transfers?.CompleteManagedTask(task, false, message);
             bool cleaned = DeleteIncompleteFetchOutput(fetchPath);
             Log($"fetch failed id='{job.Id}' site='{siteName}' remote='{remotePath}' temp='{localPath}' cleaned={cleaned} bytes={job.Done}/{job.Total} free={AvailableBytes(localPath)} batch='{batchId}' exception='{SanitizeBridgeError(ex.ToString())}'");
+            // 高可读性诊断：失败当场记下站点/路径/进度/清理结果等上下文，供诊断页导出。
+            DiagnosticLog.Failure("fetch", siteName, "download", remotePath, ex,
+                ("任务ID", job.Id), ("本地临时", localPath), ("进度", $"{job.Done}/{job.Total}"),
+                ("批次", batchId), ("残留清理", cleaned.ToString()), ("剩余空间", AvailableBytes(localPath).ToString()));
             return new(FetchJobState.Failed, message);
         }
     }
@@ -1027,6 +1031,10 @@ public sealed class RemoteBridgeService : IDisposable
             string message = SanitizeBridgeError(ex.Message);
             if (task is not null) _transfers?.CompleteManagedTask(task, false, message);
             Log($"put failed id='{job.Id}' site='{siteName}' remote='{remotePath}' src='{localPath}' bytes={job.Done}/{job.Total} exception='{SanitizeBridgeError(ex.ToString())}'");
+            // 高可读性诊断：上传失败（含 WSL 改名收尾 / ERF WRITE_CLOSE 校验）的上下文一次记全。
+            DiagnosticLog.Failure("put", siteName, "upload", remotePath, ex,
+                ("任务ID", job.Id), ("本地文件", localPath), ("进度", $"{job.Done}/{job.Total}"),
+                ("批次", batchId));
             return new(FetchJobState.Failed, message);
         }
     }
@@ -1121,6 +1129,8 @@ public sealed class RemoteBridgeService : IDisposable
             string message = SanitizeBridgeError(ex.Message);
             if (task is not null) _transfers?.CompleteManagedTask(task, false, message);
             Log($"putdir failed id='{job.Id}' site='{siteName}' remote='{remoteDir}' src='{localRoot}' files={uploaded}/{job.Total} batch='{batchId}' exception='{SanitizeBridgeError(ex.ToString())}'");
+            DiagnosticLog.Failure("putdir", siteName, "upload", remoteDir, ex,
+                ("任务ID", job.Id), ("本地根目录", localRoot), ("完成文件", $"{uploaded}/{job.Total}"), ("批次", batchId));
             return new(FetchJobState.Failed, message);
         }
     }
@@ -1263,6 +1273,9 @@ public sealed class RemoteBridgeService : IDisposable
             string message = SanitizeBridgeError(ex.Message);
             if (task is not null) _transfers?.CompleteManagedTask(task, false, message);
             Log($"fetchdir failed id='{job.Id}' site='{siteName}' remote='{remoteDir}' temp='{localRoot}' files={downloaded}/{job.Total} free={AvailableBytes(localRoot)} batch='{batchId}' exception='{SanitizeBridgeError(ex.ToString())}'");
+            DiagnosticLog.Failure("fetchdir", siteName, "download", remoteDir, ex,
+                ("任务ID", job.Id), ("本地根目录", localRoot), ("完成文件", $"{downloaded}/{job.Total}"),
+                ("批次", batchId), ("剩余空间", AvailableBytes(localRoot).ToString()));
             return new(FetchJobState.Failed, message);
         }
     }

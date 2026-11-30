@@ -365,6 +365,13 @@ public sealed class TransferTaskService
                     if (!_batchActive) { _batchActive = true; _batchDone = _batchFailed = _batchCancelled = 0; }
                     if (ok) _batchDone++; else _batchFailed++;
                     task.Finish(ok, f.Length > 3 ? f[3] : "");
+                    // 失败原文已在上面 rfs-tasks.log 落盘；这里再记一条带 UI 上下文的高可读性记录，
+                    // 供诊断页导出。排除 cancelled（用户主动取消不是故障）。
+                    if (!ok && !string.Equals(f[2], "cancel", StringComparison.Ordinal) && f.Length > 3)
+                        DiagnosticLog.FailureText("cli-" + f[2], task.Server, task.Direction,
+                            task.RemotePath.Length > 0 ? task.RemotePath : task.LocalPath, f[3],
+                            ("任务ID", task.Id), ("文件名", task.Name),
+                            ("本地路径", task.LocalPath), ("远端路径", task.RemotePath));
                     MaybeEndBatch();
                     break;
                 }

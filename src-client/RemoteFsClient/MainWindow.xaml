@@ -147,6 +147,28 @@
                         </StackPanel>
                     </Grid>
                 </TabItem>
+                <!-- 诊断页（2026-11-30）：日志源清单 + 一键导出 + 失败记录预览。
+                     布局与传输页一致的三行：顶部说明、中间可滚动列表/预览、底部按钮。 -->
+                <TabItem x:Name="DiagnosticsTab">
+                    <Grid Margin="12">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="DiagnosticsHint" Grid.Row="0" TextWrapping="Wrap" Margin="0,0,0,8"
+                                   Foreground="#555"/>
+                        <TextBlock x:Name="FailureLogLabel" Grid.Row="1" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBox x:Name="FailureLogBox" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                 FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap"/>
+                        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button x:Name="RefreshDiagButton" Click="OnRefreshDiagnostics" Padding="12,4" Margin="0,0,8,0"/>
+                            <Button x:Name="ExportDiagButton" Click="OnExportDiagnostics" Padding="12,4"/>
+                        </StackPanel>
+                    </Grid>
+                </TabItem>
             </TabControl>
         </Grid>
     </DockPanel>
