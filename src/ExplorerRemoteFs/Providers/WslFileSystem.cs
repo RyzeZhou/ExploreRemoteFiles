@@ -433,40 +433,49 @@ public sealed class WslFileSystem : IRemoteFileSystem
         string partRemote = remotePath + ".erf-part";
         string partUnc = MapPath(partRemote);
         long partLen = 0;
-        if (resume)
-        {
-            // 上传续传（SFTP 目前没有，这里反而做全了）：远端 .erf-part 已有前 N 字节
-            // 且比本地短 → 从 N 接上。失败保留 .erf-part，它是下次续传的依据。
-            try { partLen = new FileInfo(partUnc).Length; } catch { }
-            if (partLen <= 0 || partLen >= total) partLen = 0;
-        }
+        // 2026-11-30 断点续传（方案 B）：不再依赖外部 resume 开关。
+        // Explorer 粘贴走常驻服务的 PutAsync，它把 resume 硬编码为 false（服务侧没有 CLI 的
+        // ResumeStore），外部开关在本站点恒为 false —— 只留 part 而探测不到，等于白留。
+        // .erf-part 是原子上传专用临时名，它的存在就是"这个目标上次没传完"的铁证，
+        // 不会冒充正式文件 —— 与 SftpFileSystem.Upload 的"失败保留 part"策略对齐。
+        // resume 参数保留签名兼容，内部一律以 part 的实际状态为准。
+        try { partLen = new FileInfo(partUnc).Length; } catch { }
+        if (partLen < 0 || partLen > total) partLen = 0;
+        // partLen == total：数据已完整写完，上次只差最后改名（ERROR_CANCELLED 正发生在这一步）。
+        // 这种情况直接重试改名，绝不重写 500 MB —— 这是方案 B 真正省时间的地方。
+        // 边界：若源文件在失败后被换成"同长度不同内容"，这里会误用旧数据；
+        // 本站点用于固定 wheel/大文件传输，重传的是同一批文件，风险可接受。
+        bool renameOnly = partLen == total;
         bool resumed = partLen > 0;
         try
         {
-            // **改名前必须先关掉写句柄**：自己那个不带 FileShare.Delete 的句柄就是共享冲突的
-            // 持有者。.NET 的文案是"正由另一进程使用"，2026-10-04 的取证因此被带到杀软身上绕了一圈
-            // （FileOps.MoveWithRetry 的退避对这种自锁完全无效 —— 句柄永远不会自己关）。
-            // FileShare.Delete 同时给外部持有者（AV 扫描）留出让 rename 通过的余地。
-            using (var src = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused))
-            using (var dst = new FileStream(partUnc, resumed ? FileMode.Open : FileMode.Create,
-                                            FileAccess.Write, FileShare.Read | FileShare.Delete, 1 << 16))
+            if (!renameOnly)
             {
-                if (resumed)
+                // **改名前必须先关掉写句柄**：自己那个不带 FileShare.Delete 的句柄就是共享冲突的
+                // 持有者。.NET 的文案是"正由另一进程使用"，2026-10-04 的取证因此被带到杀软身上绕了一圈
+                // （FileOps.MoveWithRetry 的退避对这种自锁完全无效 —— 句柄永远不会自己关）。
+                // FileShare.Delete 同时给外部持有者（AV 扫描）留出让 rename 通过的余地。
+                using (var src = new PausableReadStream(File.OpenRead(localPath), waitWhilePaused))
+                using (var dst = new FileStream(partUnc, resumed ? FileMode.Open : FileMode.Create,
+                                                FileAccess.Write, FileShare.Read | FileShare.Delete, 1 << 16))
                 {
-                    src.Seek(partLen, SeekOrigin.Begin);
-                    dst.Seek(partLen, SeekOrigin.Begin);
+                    if (resumed)
+                    {
+                        src.Seek(partLen, SeekOrigin.Begin);
+                        dst.Seek(partLen, SeekOrigin.Begin);
+                    }
+                    var buf = new byte[1 << 16];
+                    long done = partLen;
+                    int n;
+                    while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        dst.Write(buf, 0, n);
+                        done += n;
+                        progress?.Invoke(done, total);
+                    }
+                    dst.Flush();
                 }
-                var buf = new byte[1 << 16];
-                long done = partLen;
-                int n;
-                while ((n = src.Read(buf, 0, buf.Length)) > 0)
-                {
-                    token.ThrowIfCancellationRequested();
-                    dst.Write(buf, 0, n);
-                    done += n;
-                    progress?.Invoke(done, total);
-                }
-                dst.Flush();
             }
             // 刚写完就改名：外部持有者（实测主嫌疑：AV 实时扫描刚落盘的大文件）
             // 仍可能报共享冲突 —— 有界退避把扫描期让过去（TASK-2026-10-04-01 取证）。
@@ -474,7 +483,9 @@ public sealed class WslFileSystem : IRemoteFileSystem
         }
         catch
         {
-            if (!resumed) { try { File.Delete(partUnc); } catch { } }
+            // 2026-11-30：失败一律保留 .erf-part（不再只在 !resumed 时删除）。
+            // 它是下次续传 / "只重试改名"的唯一依据；临时名不会冒充正式文件，
+            // 全量重传时 FileMode.Create 会截断它，不会串味。
             throw;
         }
         progress?.Invoke(total, total);

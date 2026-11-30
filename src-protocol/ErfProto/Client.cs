@@ -94,6 +94,19 @@ public sealed class ErfProtoClient : IDisposable
     public Task<ResultPayload> WriteCloseAsync(ulong actionId, string hash, ulong size, CancellationToken ct = default)
         => CallAsync(FrameType.WriteClose, actionId, ProtoJson.ToBytes(new WriteCloseReq(actionId, hash, size)), ct);
 
+    // FSY 对接补齐的四个动作帧：客户端只做组帧/收 RESULT，不内嵌"该不该删/该不该传"的判断。
+    public Task<ResultPayload> RenameAsync(string from, string to, bool overwrite, ulong actionId, CancellationToken ct = default)
+        => CallAsync(FrameType.Rename, actionId, ProtoJson.ToBytes(new RenameReq(actionId, from, to, overwrite)), ct);
+
+    public Task<ResultPayload> SetAttrAsync(SetAttrReq req, CancellationToken ct = default)
+        => CallAsync(FrameType.SetAttr, req.ActionId, ProtoJson.ToBytes(req), ct);
+
+    public Task<ResultPayload> DeleteAsync(DeleteReq req, CancellationToken ct = default)
+        => CallAsync(FrameType.Delete, req.ActionId, ProtoJson.ToBytes(req), ct);
+
+    public Task<ResultPayload> VerifyAsync(VerifyReq req, CancellationToken ct = default)
+        => CallAsync(FrameType.Verify, req.ActionId, ProtoJson.ToBytes(req), ct);
+
     /// <summary>下载：READ_OPEN 后服务端推 DATA 帧直到 RESULT{size,hash,complete}。
     /// 从 offset 续传;收到的字节顺序写入 output，并校验**所收范围** xxh3。onBytes 上报本次已收字节。
     /// 信用背压（草案 §3）：按消费增量回 WINDOW_UPDATE，服务端在途量受 BDP 自适应窗口约束;

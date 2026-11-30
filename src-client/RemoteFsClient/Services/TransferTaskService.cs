@@ -317,7 +317,13 @@ public sealed class TransferTaskService
         if (f[0] == "B" && f.Length >= 8)
             Log("BEGIN id=" + f[1] + " server=" + f[3] + " dir=" + f[2] + " name=" + f[4] + " total=" + f[7] + " pid=" + (f.Length > 8 ? f[8] : "-"));
         else if (f[0] == "E" && f.Length >= 3)
-            Log("END status=" + f[2]);
+        {
+            // 失败原因落盘：E 帧第 4 列是 JobReporter.End(false, message) 传来的异常原文。
+            // 之前只记 status=fail，异常在服务进程里"看得到但没留下"，大文件收尾失败无法定性。
+            // f.Length >= 4 兼容旧版 CLI 只发 3 列；换行压成空格，保证诊断日志单行可 grep。
+            string detail = f.Length >= 4 ? f[3].Replace('\r', ' ').Replace('\n', ' ') : "";
+            Log("END status=" + f[2] + (detail.Length > 0 ? " message=" + detail : ""));
+        }
         _dispatcher.BeginInvoke(() =>
         {
             switch (f[0])

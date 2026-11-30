@@ -32,6 +32,35 @@ public sealed record WriteCloseReq(
     [property: JsonPropertyName("expected_hash")] string ExpectedHash,
     [property: JsonPropertyName("expected_size")] ulong ExpectedSize);
 
+// FSY 对接补齐的四个动作帧请求载荷：字段与 erfproto-wire::action 同源（snake_case），
+// 缺失字段走 Rust 侧 serde(default)，不擅自扩写语义。
+public sealed record RenameReq(
+    [property: JsonPropertyName("action_id")] ulong ActionId,
+    [property: JsonPropertyName("from")] string From,
+    [property: JsonPropertyName("to")] string To,
+    [property: JsonPropertyName("overwrite")] bool Overwrite = false);
+
+public sealed record SetAttrReq(
+    [property: JsonPropertyName("action_id")] ulong ActionId,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("mtime_ns")] ulong? MtimeNs = null,
+    [property: JsonPropertyName("mode")] uint? Mode = null,
+    [property: JsonPropertyName("uid")] uint? Uid = null,
+    [property: JsonPropertyName("gid")] uint? Gid = null);
+
+public sealed record DeleteReq(
+    [property: JsonPropertyName("action_id")] ulong ActionId,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("precondition")] Precondition? Precondition = null,
+    // 逐目录删除门（§15.1）：客户端 attest 源侧扫描完整，false 会被服务端 fail-safe 拒绝。
+    [property: JsonPropertyName("source_scan_complete")] bool SourceScanComplete = false);
+
+public sealed record VerifyReq(
+    [property: JsonPropertyName("action_id")] ulong ActionId,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("hash")] string Hash,
+    [property: JsonPropertyName("size")] ulong Size);
+
 /// <summary>READ_OPEN（下载）：从 Offset 起读;服务端推 DATA 帧＋结尾 RESULT{size,hash,complete}。</summary>
 public sealed record ReadOpenReq(
     [property: JsonPropertyName("action_id")] ulong ActionId,
