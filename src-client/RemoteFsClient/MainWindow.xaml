@@ -3,6 +3,10 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Explorer Remote FS" Height="550" Width="780"
         Loaded="OnLoaded">
+    <Window.Resources>
+        <!-- 「取消整批」按钮只在有批次号时出现（按目录分组的旧场景没有批次号） -->
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+    </Window.Resources>
     <DockPanel>
         <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,8,8,4">
             <Button x:Name="NewButton" Click="OnNew" Padding="10,4" Margin="0,0,6,0"/>
@@ -95,8 +99,9 @@
                         </Grid.RowDefinitions>
                         <TextBlock x:Name="TransferSummary" Grid.Row="0" Margin="0,0,0,8" TextWrapping="Wrap"/>
                         <ListView x:Name="TransferList" Grid.Row="1" BorderThickness="1">
-                            <!-- 按目录折叠：一次操作里落在同一目录的传输收进一个可折叠组，
-                                 队列不再是一长条平铺。分组键见 TransferTask.GroupKey。 -->
+                            <!-- 按**批次**折叠：一次粘贴 / 一个文件夹 = 一组（分组键见 TransferTask.Group）。
+                                 组头 = "站点 · 方向 (N)" + 这批落到哪个目录 + 「取消整批」。
+                                 旧实现按目标目录分组，一次粘贴里文件分散到不同子目录就变成每组 1 个。 -->
                             <ListView.GroupStyle>
                                 <GroupStyle>
                                     <GroupStyle.ContainerStyle>
@@ -107,8 +112,16 @@
                                                         <Expander IsExpanded="True" Margin="0,1,0,1">
                                                             <Expander.Header>
                                                                 <StackPanel Orientation="Horizontal">
-                                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"/>
+                                                                    <TextBlock Text="{Binding Name.Label}" FontWeight="SemiBold"/>
                                                                     <TextBlock Text="{Binding ItemCount, StringFormat=' ({0})'}" Foreground="#777" Margin="4,0,0,0"/>
+                                                                    <TextBlock Text="{Binding Name.Detail}" Foreground="#999" FontSize="11"
+                                                                               Margin="10,0,0,0" VerticalAlignment="Center"
+                                                                               TextTrimming="CharacterEllipsis" MaxWidth="300"/>
+                                                                    <Button Content="{Binding Name.CancelLabel}"
+                                                                            Click="OnCancelBatch"
+                                                                            Tag="{Binding Name.BatchId}"
+                                                                            Visibility="{Binding Name.HasBatch, Converter={StaticResource BoolToVis}}"
+                                                                            Padding="8,0" Margin="12,0,0,0" MinHeight="18"/>
                                                                 </StackPanel>
                                                             </Expander.Header>
                                                             <ItemsPresenter/>

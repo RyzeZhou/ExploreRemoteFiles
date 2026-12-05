@@ -82,11 +82,13 @@ public partial class MainWindow : Window
         _transferService = service;
         ObservableCollection<TransferTask> tasks = service.Tasks;
         _tasks = tasks;
-        // 按目录分组（TransferTask.GroupKey）：一次操作里落在同一目录的传输收进一个
-        // 可折叠组，队列不再是一长条平铺。
+        // 按**批次**分组（TransferTask.Group）：一次粘贴 / 一个文件夹 = 一组。
+        // 旧实现按目标目录分组，一次粘贴里文件分散到不同子目录就退化成"一组一个文件"，
+        // 看着像没聚拢，也没法整批取消 —— 这就是用户截图里每组都只有 (1) 的原因。
+        // 拿不到批次号时 Group 内部退回按目录，行为与旧版一致。
         _transferView = new System.Windows.Data.CollectionViewSource { Source = tasks };
         _transferView.GroupDescriptions.Add(
-            new System.Windows.Data.PropertyGroupDescription(nameof(TransferTask.GroupKey)));
+            new System.Windows.Data.PropertyGroupDescription(nameof(TransferTask.Group)));
         TransferList.ItemsSource = _transferView.View;
         _transferSummaryTimer = new System.Windows.Threading.DispatcherTimer
         {
@@ -113,6 +115,15 @@ public partial class MainWindow : Window
     private void OnCancelTask(object sender, RoutedEventArgs e)
     {
         if ((sender as System.Windows.Controls.Button)?.Tag is TransferTask task) _transferService?.Cancel(task);
+        UpdateTransferSummary();
+    }
+
+    /// <summary>组头「取消整批」：一次粘贴里还没完成的任务按批次一起停。
+    /// Tag 绑的是分组键上的 BatchId（按目录分组的旧场景为空，按钮本身不显示）。</summary>
+    private void OnCancelBatch(object sender, RoutedEventArgs e)
+    {
+        if ((sender as System.Windows.Controls.Button)?.Tag is string batchId && batchId.Length > 0)
+            _transferService?.CancelBatch(batchId);
         UpdateTransferSummary();
     }
 

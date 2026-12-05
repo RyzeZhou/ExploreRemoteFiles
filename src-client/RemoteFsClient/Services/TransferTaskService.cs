@@ -35,6 +35,40 @@ public sealed class TransferTask : INotifyPropertyChanged
             return path.Length > 0 ? path : (BatchId.Length > 0 ? BatchId : Name);
         }
     }
+    private BatchGroupKey? _group;
+
+    /// <summary>列表分组键：**同一次操作**（一次粘贴 / 一个文件夹）收进一个可折叠组。
+    /// 以前是按目标目录分组，可一次粘贴里文件分散到不同子目录，就退化成"一组一个文件"——
+    /// 界面上看着像没聚拢（用户截图里那个 (1) 就是）。现在批次号优先，只有拿不到批次号
+    /// （老 CLI 不上报）才退回按目录。
+    /// 键必须是对象而非字符串：相等性要按批次判，表头要显示人话。</summary>
+    public BatchGroupKey Group => _group ??= BuildGroup();
+
+    private BatchGroupKey BuildGroup()
+    {
+        bool up = Direction == "upload";
+        string verb = up ? (Ui.IsEnglish ? "Upload" : "上传") : (Ui.IsEnglish ? "Download" : "下载");
+        if (!string.IsNullOrEmpty(BatchId))
+        {
+            return new BatchGroupKey
+            {
+                Identity = "b:" + BatchId,
+                BatchId = BatchId,
+                Label = (Server.Length > 0 ? Server + " · " : "") + verb,
+                Detail = GroupKey,      // 组头的灰色小字：这批落到哪个目录
+                CancelLabel = Ui.IsEnglish ? "Cancel batch" : "取消整批",
+            };
+        }
+        return new BatchGroupKey
+        {
+            Identity = "d:" + GroupKey,
+            BatchId = "",
+            Label = GroupKey,
+            Detail = "",
+            CancelLabel = "",
+        };
+    }
+
     /// <summary>同一次用户操作（一次复制 / 一个文件夹）的批次号：
     /// 取消时按批次一起停 —— 复制引擎取消的语义就是"这次复制不做了"。</summary>
     public string BatchId { get; init; } = "";
@@ -605,4 +639,31 @@ public sealed class TransferTaskService
             if (t.Id == id) return t;
         return null;
     }
+}
+
+/// <summary>
+/// 传输列表的分组键。相等性按 <see cref="Identity"/>（批次号，或退回时的目录）判定，
+/// 表头文案走 <see cref="Label"/> —— 这样既能按批次聚拢，又能显示人话而不是一串批号。
+/// 注：WPF 分组用的是键的相等性，绑定显示时走 ToString()/属性，两者分开是必要的。
+/// </summary>
+public sealed class BatchGroupKey : IEquatable<BatchGroupKey>
+{
+    public string Identity { get; init; } = "";
+    public string BatchId { get; init; } = "";
+    public string Label { get; init; } = "";
+    /// <summary>这批落到哪个目录（组头灰色小字）；目录分组的场景留空。</summary>
+    public string Detail { get; init; } = "";
+    public string CancelLabel { get; init; } = "";
+
+    /// <summary>有批次号才允许"取消整批"；按目录分组的旧情况不显示这个按钮。</summary>
+    public bool HasBatch => BatchId.Length > 0;
+
+    public bool Equals(BatchGroupKey? other) =>
+        other is not null && string.Equals(Identity, other.Identity, StringComparison.Ordinal);
+
+    public override bool Equals(object? obj) => Equals(obj as BatchGroupKey);
+
+    public override int GetHashCode() => Identity.GetHashCode(StringComparison.Ordinal);
+
+    public override string ToString() => Label;
 }
