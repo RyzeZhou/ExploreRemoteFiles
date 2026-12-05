@@ -40,6 +40,7 @@
 #define MENU_TERM_PWSH 14
 #define MENU_TERM_VSCODE 15
 #define MENU_COPY_UNC 16      // 仅 wsl 站点：复制 \\wsl.localhost\<发行版>\… 形式的路径
+#define MENU_RESOLVE 17       // 仅"未解析符号链接"：显式再问一次目标（双击到不了这里，见下方说明）
 #define MENU_CUSTOM_BASE 100
 
 #define MAX_SEL 64
@@ -1832,6 +1833,9 @@ struct UnresolvedLinkPrompt
     WCHAR site[64];
     WCHAR folder[600];
     WCHAR name[MAX_PATH];
+    // TRUE = 双击路径：先问一句再解析；FALSE = 用户从右键菜单点了「解析链接目标…」，
+    // 意图已经明确，直接解析、只报结果。
+    BOOL  ask;
 };
 
 static DWORD WINAPI UnresolvedLinkPromptProc(LPVOID param)
@@ -1840,15 +1844,18 @@ static DWORD WINAPI UnresolvedLinkPromptProc(LPVOID param)
     WCHAR full[700];
     JoinPath(p->folder, p->name, full, ARRAYSIZE(full));
 
-    WCHAR msg[1400];
-    StringCchPrintfW(msg, ARRAYSIZE(msg),
-        L"「%s」是符号链接，目标暂时解析不出来。\n\n"
-        L"常见原因：它指向的磁盘/挂载点没有挂上，或者那块存储暂时没有响应。\n\n"
-        L"要继续尝试解析吗？最多等 20 秒；选「否」不会做任何操作。",
-        p->name);
-    int answer = MessageBoxW(NULL, msg, L"易远传",
-                             MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON1 | MB_SETFOREGROUND);
-    if (answer != IDYES) { delete p; return 0; }
+    if (p->ask)
+    {
+        WCHAR msg[1400];
+        StringCchPrintfW(msg, ARRAYSIZE(msg),
+            L"「%s」是符号链接，目标暂时解析不出来。\n\n"
+            L"常见原因：它指向的磁盘/挂载点没有挂上，或者那块存储暂时没有响应。\n\n"
+            L"要继续尝试解析吗？最多等 20 秒；选「否」不会做任何操作。",
+            p->name);
+        int answer = MessageBoxW(NULL, msg, L"易远传",
+                                 MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON1 | MB_SETFOREGROUND);
+        if (answer != IDYES) { delete p; return 0; }
+    }
 
     std::string reply;
     BOOL ok = FtpBridgeResolve(p->site, full, reply, 25000);
@@ -1895,13 +1902,14 @@ static DWORD WINAPI UnresolvedLinkPromptProc(LPVOID param)
     return 0;
 }
 
-static void PromptUnresolvedLink(PCWSTR site, PCWSTR folder, PCWSTR name)
+static void PromptUnresolvedLink(PCWSTR site, PCWSTR folder, PCWSTR name, BOOL ask)
 {
     UnresolvedLinkPrompt *p = new (std::nothrow) UnresolvedLinkPrompt{};
     if (!p) return;
     StringCchCopyW(p->site, ARRAYSIZE(p->site), site ? site : L"");
     StringCchCopyW(p->folder, ARRAYSIZE(p->folder), folder ? folder : L"/");
     StringCchCopyW(p->name, ARRAYSIZE(p->name), name ? name : L"");
+    p->ask = ask;
     // 独立线程：这里不能占 Explorer 的调用栈，否则一个慢链接会把整个窗口冻住。
     HANDLE h = CreateThread(NULL, 0, UnresolvedLinkPromptProc, p, 0, NULL);
     if (h) CloseHandle(h);
@@ -1917,7 +1925,7 @@ static void OpenRemote(HWND hwnd, PCWSTR site, PCWSTR folder, PCWSTR name, BOOL 
     if (FtpIsUnresolvedLink(site, folder, name))
     {
         ProbeLog(L"[DBLCLK] unresolved symlink '%s' site='%s' -> 交给用户决定", name, site);
-        PromptUnresolvedLink(site, folder, name);
+        PromptUnresolvedLink(site, folder, name, TRUE);
         return;
     }
 
@@ -3678,6 +3686,12 @@ public:
         if(defaultOnly) return MAKE_HRESULT(SEVERITY_SUCCESS,0,1);
         InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_EDIT,ExplorerText(L"menu.edit",L"编辑",L"Edit"));
         InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_DOWNLOAD,ExplorerText(L"menu.download",L"下载",L"Download"));
+        // 未解析的符号链接：给一个明确入口。双击在 shell 里到不了我们的菜单
+        //（2026-12-05 实测：双击期间 DLL 只收到视图创建，没有任何菜单调用），
+        // 所以这里不能只靠 OpenRemote 的拦截。
+        if (sel.count == 1 && FtpIsUnresolvedLink(sel.site, sel.folder, sel.names[0]))
+            InsertMenuW(m,i++,MF_BYPOSITION,first+MENU_RESOLVE,
+                        ExplorerText(L"menu.resolve_link",L"解析链接目标…",L"Resolve link target..."));
         InsertMenuW(m,i++,MF_BYPOSITION|MF_SEPARATOR,0,NULL);
     }
     if(defaultOnly) return MAKE_HRESULT(SEVERITY_SUCCESS,0,0);
@@ -3747,6 +3761,7 @@ public:
     if(id>=MENU_CUSTOM_BASE){ RunCustomCommand(ci->hwnd,sel.site,sel.folder,sel.names[0],id-MENU_CUSTOM_BASE); if(sel.notify)CoTaskMemFree(sel.notify); return S_OK; }
     switch(id){
     case MENU_OPEN: for(int k=0;k<sel.count;k++) OpenRemote(ci->hwnd,sel.site,sel.folder,sel.names[k],FALSE); break;
+    case MENU_RESOLVE: PromptUnresolvedLink(sel.site, sel.folder, sel.names[0], FALSE); break;
     case MENU_EDIT: for(int k=0;k<sel.count;k++) OpenRemote(ci->hwnd,sel.site,sel.folder,sel.names[k],TRUE); break;
     case MENU_DOWNLOAD: DownloadFiles(ci->hwnd,sel.site,sel.folder,pnames,sel.count); break;
     case MENU_COPY_CLIP: CopyClipboard(ci->hwnd,sel.site,sel.folder,pnames,sel.count); break;
