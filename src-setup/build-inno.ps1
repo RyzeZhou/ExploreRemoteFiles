@@ -1,4 +1,5 @@
-﻿# 用 Inno Setup 编译安装包：src-setup\erf.iss -> dist\Erf-<版本>-Setup.exe
+﻿# 用 Inno Setup 编译安装包：src-setup\erf.iss -> D:\tools\编译安装包\Erf-<版本>-Setup.exe
+# （-OutputDir 可覆盖；没有 D 盘的环境自动退回 dist\）
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File src-setup\build-inno.ps1
 #
@@ -8,11 +9,18 @@
 # ASCII only（PowerShell 5.1 对无 BOM 文件按 ANSI 解，中文注释会吃掉代码行）。
 param(
     [string]$PayloadDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\ExplorerRemoteFs-win-x64'),
-    [string]$OutputDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
+    # 编译好的安装包统一落到 D:\tools\编译安装包（跨项目约定：产物集中一处，便于查找）。
+    # 换到没有这个盘的环境（别人克隆、CI）时退回项目的 dist\，不让脚本依赖个人路径。
+    [string]$OutputDir = $(if (Test-Path 'D:\tools') { 'D:\tools\编译安装包' } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'dist' }),
     [string]$Iscc = '',
     [string]$DllSha256 = ''
 )
 $ErrorActionPreference = 'Stop'
+
+# 归档目录可能还不存在（新机器/清理过），先建好：ISCC 不会替你创建 OutputDir。
+if (-not (Test-Path -LiteralPath $OutputDir)) {
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+}
 
 function Get-Sha256([string]$path) {
     # 不用 Get-FileHash：受限/精简会话里它可能不存在（实测在本机 PS 5.1 下报 CommandNotFound）

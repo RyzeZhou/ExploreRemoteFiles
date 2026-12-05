@@ -2,7 +2,8 @@
 ;  易远传 (Explorer Remote Files) —— Inno Setup 安装脚本
 ;
 ;  编译：  src-setup\build-inno.ps1        （内部就是 ISCC.exe erf.iss）
-;  产物：  dist\Erf-0.2-Alpha-Setup.exe   （单文件、自包含，双击即经典向导；文件名随 AppVersion 变）
+;  产物：  D:\tools\编译安装包\Erf-<版本>-Setup.exe（由 build-inno.ps1 传 /DOutputDir；
+;          在本机没有 D 盘时它自动退回 dist\。单文件、自包含，双击即经典向导）
 ;
 ;  为什么是 Inno：这套"选择安装目录 → 下一步 → 安装 → 完成"的向导、升级/回滚、
 ;  "应用和功能"里的卸载项、静默安装（/VERYSILENT /DIR /LOG）、数字签名接入，
