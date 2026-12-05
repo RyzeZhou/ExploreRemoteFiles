@@ -40,6 +40,15 @@ public interface IRemoteFileSystem : IDisposable
     /// 为了一个名字去列一整目录在远程是纯浪费。目标不存在时返回 null（与 List 的"不存在"一致）。</summary>
     RemoteEntry? Stat(string path);
 
+    /// <summary>带预算的属性查询：**只给"双击前快速判定"用**。
+    ///
+    /// 双击一个可能是悬空链接的条目时，用户要的是"立刻有反应"，不是一个等满 15 秒的沙漏。
+    /// 600ms 内判不出目标类型就返回 <see cref="RemoteEntry.SymlinkUnresolved"/>，由调用方
+    /// 决定要不要**再问用户**是否继续解析（那时才配得上 15 秒的等待）。
+    ///
+    /// 默认实现忽略预算（FTP/WSL 没有"跟随链接会卡住"这个问题）；SFTP 家族（含 erf）覆写。</summary>
+    RemoteEntry? Stat(string path, TimeSpan probeBudget) => Stat(path);
+
     /// <summary>设置远程文件的修改时间（UTC）。
     ///
     /// **这是同步正确性的前提**：不改远程 mtime，两端就永远"看起来不一致"，

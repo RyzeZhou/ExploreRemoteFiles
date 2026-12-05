@@ -110,6 +110,9 @@ switch (argv[0].ToLowerInvariant())
     case "open":
         CmdOpen(argv);
         break;
+    case "open-ask":
+        CmdOpenAsk(argv);
+        break;
     case "dup":
         CmdDup(argv);
         break;
@@ -143,6 +146,9 @@ static void PrintUsage()
           chown <name> <path> <user[:group]>  Change owner/group (SFTP; - = keep)
           get <name> <remote> <local> Download remote file to local path
           dup <name> <from> <to>  Duplicate remote file (server-side copy)
+          open <spec>           Shell "open" verb: download+launch, or ask when the
+                                item is a symlink whose target cannot be resolved
+          open-ask <spec>       Second phase of open: prompt, then resolve (15s)
 
           Remote paths may use the erfwrt: prefix (e.g. erfwrt:/mnt/data/staging),
           same as the GUI address bar. It is stripped internally and exists so
@@ -295,10 +301,14 @@ static void CmdResolve(string[] args)
     if (args.Length < 3) { PrintUsage(); return; }
     var conn = Find(args[1]);
     var sw = System.Diagnostics.Stopwatch.StartNew();
+    // 第四个参数可选：探测预算(ms)。不给就是正常超时（15s，"用户主动在等"的语义）；
+    // 给了就走双击前那条快判路径，用来验证预算是否真的生效。
+    TimeSpan? budget = args.Length >= 4 && int.TryParse(args[3], out int ms) && ms >= 50
+        ? TimeSpan.FromMilliseconds(ms) : null;
     try
     {
         var fs = ProviderFactory.Get(conn);
-        var e = fs.Stat(args[2]);   // Stat 用正常超时（15s），这是"用户主动在等"
+        var e = budget is { } b ? fs.Stat(args[2], b) : fs.Stat(args[2]);
         string verdict = e is null ? "dangling"
             : e.SymlinkUnresolved ? "unresolved"
             : e.IsDirectory ? "folder" : "file";
@@ -822,60 +832,198 @@ static void CmdGet(string[] args)
     }
 }
 
-static void CmdOpen(string[] args)
+// ── 双击 / 回车 / 工具栏「打开」的落地实现 ────────────────────────────────
+//
+// shell 走的是 ProgID 的 shell\open\command（安装包注册
+// RemoteFsFileType\shell\open\command = cli open "%1"），%1 是 FORPARSING 名：
+//   ::{C816CE0E-…}\WSL-ERF:/home/zhou/x.md   （桌面级解析名）
+//   erf:WSL-ERF:/home/zhou/x.md             （地址栏形态）
+//
+// **这条路不经过 DLL 的 IContextMenu** —— 这就是扩展侧 [DBLCLK] 日志一直是 0 条、
+// 而在 C++ 里拦截双击永远拦不到的原因（2026-12-05 顺着"双击只转圈没反馈"查出来的）。
+// 反过来说：真正的拦截点在这里，能拿到 %1 的完整路径，也能自己弹窗。
+//
+// 两条纪律（用户 2026-12-05 拍板）：
+//  1) 悬空 / 未解析的符号链接**不替用户判死**：列表里先退化为普通文件，双击时问
+//     "要不要继续尝试解析"，选「否」就什么都不做；
+//  2) 这个询问不能挂在 Explorer 的等待里 —— 进程是 shell 起的，它在等我们退出。
+//     所以需要交互时立刻另起一个分离进程（open-ask），当前进程马上 return。
+//     原来的实现是直接 Download，一个指向未挂载盘的链接要等 17 秒，然后因为 CLI 是
+//     WinExe（没有控制台）把 Console.Error 全丢了 —— 用户看到的就是"转圈圈，没反馈"。
+
+// 干跑开关：只打印"本来要做什么"，不下载、不弹窗、不启动程序。给无 GUI 的自测用。
+static bool OpenDryRun() => Environment.GetEnvironmentVariable("ERF_OPEN_DRYRUN") == "1";
+
+/// <summary>
+/// 双击路径的落盘日志。这条链路没有控制台（WinExe + shell 拉起），出问题时用户能给的
+/// 只有"双击没反应"。把每一步的判断与耗时记在 %TEMP%\rfs-open.log 里，事后可复盘。
+/// 只记路径与耗时，不记密码/凭据。
+/// </summary>
+static void OpenLog(string message)
 {
-    // Invoked by the shell's registered "open" verb on our remote items:
-    //   ExplorerRemoteFs.Cli.exe open "WSL:/home/zhou/doc.txt"
-    // (spec is the FORPARSING display name, i.e. site: + remote path).
-    // Downloads the file to a temp cache and opens it with the default
-    // association — this powers double-click / Enter / the top "Open" bar
-    // button, which resolve the default verb through IQueryAssociations.
-    if (args.Length < 2) { PrintUsage(); return; }
-    string spec = args[1];
-    // Explorer substitutes an item's FORPARSING name into a ProgID command.
-    // Our namespace correctly returns a qualified private Shell parsing name
-    // (::{CLSID}\WSL:/path), whereas the CLI's provider grammar starts at
-    // WSL:/path.  Accept both forms so native double-click / Enter reaches
-    // exactly the same remote file as the context-menu Open command.
+    try
+    {
+        File.AppendAllText(Path.Combine(Path.GetTempPath(), "rfs-open.log"),
+            $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+    }
+    catch { /* 日志写不进去不影响主流程 */ }
+}
+
+/// <summary>去掉 shell 前缀，只留 "site:/path"（两种解析名形态都要认）。</summary>
+static string NormalizeOpenSpec(string spec)
+{
     if (spec.StartsWith("::{", StringComparison.Ordinal))
     {
         int namespaceEnd = spec.IndexOf("}\\", StringComparison.Ordinal);
         if (namespaceEnd >= 0) spec = spec[(namespaceEnd + 2)..];
     }
     if (spec.StartsWith("erf:", StringComparison.OrdinalIgnoreCase)) spec = spec[4..];
+    return spec;
+}
+
+static void CmdOpen(string[] args) => OpenCore(args, ask: false);
+
+// 用户已经同意"继续解析"之后的那一段：允许等正常超时（15s），结果按 folder/file/
+// dangling/unresolved 分流。独立进程运行，Explorer 早已不再等我们。
+static void CmdOpenAsk(string[] args) => OpenCore(args, ask: true);
+
+static void OpenCore(string[] args, bool ask)
+{
+    if (args.Length < 2) { PrintUsage(); return; }
+    string spec = NormalizeOpenSpec(args[1]);
     int colon = spec.IndexOf(':');
     if (colon <= 0)
     {
-        Console.Error.WriteLine($"FAIL: cannot parse remote spec '{spec}' (expected site:/path)");
-        Environment.Exit(2);
+        OpenNotice("无法打开", $"看不懂这个远程路径：\n{args[1]}");
         return;
     }
-    var conn = Find(spec[..colon]);
+    string site = spec[..colon];
     string remotePath = spec[(colon + 1)..];
     if (remotePath.Length == 0) remotePath = "/";
+    string name = remotePath.TrimEnd('/');
+    int slash = name.LastIndexOf('/');
+    if (slash >= 0) name = name[(slash + 1)..];
+    if (name.Length == 0) name = "/";
+
+    // 不用 Find()：它在站点不存在时 Environment.Exit(1)，在双击场景里等于"点了没反应"。
+    var conn = ConnectionStore.Load().FirstOrDefault(c => c.Name.Equals(site, StringComparison.OrdinalIgnoreCase));
+    if (conn is null)
+    {
+        OpenNotice("无法打开", $"找不到站点「{site}」。\n它可能被改名或删除了。");
+        return;
+    }
+    if (string.IsNullOrEmpty(conn.Password) &&
+        ExplorerRemoteFs.Config.CredentialManager.TryRead(conn.Name, out _, out string secret))
+    {
+        conn.Password = secret;
+    }
+
     try
     {
-        string name = remotePath;
-        int slash = name.LastIndexOf('/');
-        if (slash >= 0) name = name[(slash + 1)..];
-        string local = Path.Combine(Path.GetTempPath(),
-            "rfs-open-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-" + name);
-        try { if (File.Exists(local)) File.Delete(local); } catch { }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        OpenLog($"{(ask ? "open-ask" : "open")} spec='{spec}'");
         var fs = ProviderFactory.Get(conn);
-        // Opening is staging for a local application, not a user-visible
-        // transfer job.  Right-click Open has the same semantics; keep the
-        // transfer queue reserved for explicit copy/upload/download requests.
-        fs.Download(remotePath, local);
-        var psi = new System.Diagnostics.ProcessStartInfo(local) { UseShellExecute = true };
-        System.Diagnostics.Process.Start(psi);
-        Console.WriteLine($"OPEN: {remotePath} -> {local}");
+
+        // ── 第二步（用户已同意等）：正常超时问一次，按结果分流 ──────────────
+        if (ask)
+        {
+            if (!OpenConfirmResolve(name)) { OpenLog($"取消解析 '{remotePath}'"); return; }   // 选「否」：什么都不做
+            var e = fs.Stat(remotePath);             // 15s —— 这一次是用户自愿付的
+            OpenLog($"解析 '{remotePath}' -> {(e is null ? "dangling" : e.SymlinkUnresolved ? "unresolved" : e.IsDirectory ? "folder" : "file")} {sw.ElapsedMilliseconds}ms");
+            if (e is null)
+            {
+                OpenNotice("链接目标不存在", $"「{name}」指向的目标已经不在了（悬空链接）。\n\n可以在右键菜单里把它删掉。");
+                return;
+            }
+            if (e.SymlinkUnresolved)
+            {
+                OpenNotice("还是解析不出来", $"「{name}」的目标这次仍然没有回应。\n\n通常是它所在的磁盘/挂载点没挂上。挂好之后按 F5 再试。");
+                return;
+            }
+            if (e.IsDirectory) { OpenFolder(conn.Name, remotePath); return; }
+            OpenFile(fs, remotePath, name);
+            return;
+        }
+
+        // ── 第一步（双击当下）：600ms 快判，判不出来就把决定权交给用户 ──────
+        var probe = fs.Stat(remotePath, TimeSpan.FromMilliseconds(600));
+        OpenLog($"快判 '{remotePath}' -> {(probe is null ? "null" : $"link={probe.IsSymlink} unresolved={probe.SymlinkUnresolved} dangling={probe.SymlinkDangling} dir={probe.IsDirectory}")} {sw.ElapsedMilliseconds}ms");
+        if (probe is null)
+        {
+            OpenNotice("打不开", $"「{name}」不存在，或者已经被删掉了。");
+            return;
+        }
+        if (probe.IsSymlink && (probe.SymlinkUnresolved || probe.SymlinkDangling))
+        {
+            if (OpenDryRun()) { Console.WriteLine($"ASK\t{remotePath}"); return; }
+            RelaunchAsAsk(spec);   // 立刻把交互交出去，本进程马上退出
+            return;
+        }
+        if (probe.IsDirectory) { OpenFolder(conn.Name, remotePath); return; }
+        OpenFile(fs, remotePath, name);
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"FAIL: {ex.Message}");
         ProviderFactory.Invalidate(conn.Name);
-        Environment.Exit(2);
+        OpenNotice("打不开", $"{remotePath}\n\n{ex.Message}");
     }
+}
+
+/// <summary>下载到临时目录并按系统默认关联打开（与右键「打开」同一语义）。</summary>
+static void OpenFile(IRemoteFileSystem fs, string remotePath, string name)
+{
+    string local = Path.Combine(Path.GetTempPath(),
+        "rfs-open-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-" + name);
+    if (OpenDryRun()) { Console.WriteLine($"OPEN\t{remotePath}\t{local}"); return; }
+    try { if (File.Exists(local)) File.Delete(local); } catch { }
+    // Opening is staging for a local application, not a user-visible
+    // transfer job.  Right-click Open has the same semantics; keep the
+    // transfer queue reserved for explicit copy/upload/download requests.
+    fs.Download(remotePath, local);
+    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(local) { UseShellExecute = true });
+}
+
+/// <summary>目标是目录时用命名空间自己吐出来的合格解析名导航（能被 ParseDisplayName 接回）。</summary>
+static void OpenFolder(string site, string remotePath)
+{
+    string nsPath = "::{C816CE0E-728C-4FC9-98E5-D0B35B384597}\\" + site + ":" + remotePath;
+    if (OpenDryRun()) { Console.WriteLine($"NAV\t{nsPath}"); return; }
+    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{nsPath}\"")
+    {
+        UseShellExecute = true
+    });
+}
+
+/// <summary>把"要不要继续解析"的交互挪到独立进程：shell 在等当前进程退出，别让它陪着转圈。</summary>
+static void RelaunchAsAsk(string spec)
+{
+    string? self = Environment.ProcessPath;
+    if (string.IsNullOrEmpty(self)) return;
+    var psi = new System.Diagnostics.ProcessStartInfo(self)
+    {
+        UseShellExecute = false,   // 复用同一个可执行文件；不走 shell，避免再进一次 ProgID
+        CreateNoWindow = true
+    };
+    psi.ArgumentList.Add("open-ask");
+    psi.ArgumentList.Add(spec);
+    System.Diagnostics.Process.Start(psi);
+}
+
+static bool OpenConfirmResolve(string name)
+{
+    if (OpenDryRun()) { Console.WriteLine($"ASK-CONFIRM\t{name}"); return true; }
+    string text =
+        $"「{name}」是符号链接，但目标暂时解析不出来。\n\n" +
+        "常见原因：它指向的磁盘/挂载点没有挂上，或者那块存储暂时没有响应。\n\n" +
+        "要继续尝试解析吗？最多等 20 秒；选「否」不会做任何操作。";
+    return ErfDialog.YesNo("易远传", text);
+}
+
+/// <summary>CLI 是 WinExe（没有控制台），所以凡是需要人看见的结论都必须走 MessageBox。</summary>
+static void OpenNotice(string caption, string text)
+{
+    if (OpenDryRun()) { Console.WriteLine($"NOTICE\t{caption}\t{text.Replace('\n', ' ')}"); return; }
+    ErfDialog.Info("易远传 — " + caption, text);
 }
 
 static void CmdDup(string[] args)
@@ -1019,4 +1167,33 @@ internal static class ClipboardFiles
         finally { CloseClipboard(); }
         return list;
     }
+}
+
+/// <summary>
+/// CLI 以 WinExe 运行（被 shell 的 open 动词拉起时没有控制台），Console.Error 写出去
+/// 没人能看见 —— "下载失败"曾经就是这样变成"转圈后什么都没有"的。
+/// 所以需要人看见的结论一律走 MessageBox：它不依赖控制台、也不需要 WPF/WinForms 引用。
+/// </summary>
+internal static class ErfDialog
+{
+    private const uint MB_OK = 0x00000000;
+    private const uint MB_YESNO = 0x00000004;
+    private const uint MB_ICONERROR = 0x00000010;
+    private const uint MB_ICONWARNING = 0x00000030;
+    private const uint MB_SETFOREGROUND = 0x00010000;
+    private const uint MB_TOPMOST = 0x00040000;
+    private const int IDYES = 6;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
+
+    /// <summary>是/否：返回 true = 用户选了「是」。</summary>
+    public static bool YesNo(string caption, string text)
+        => MessageBoxW(IntPtr.Zero, text, caption,
+                       MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
+
+    /// <summary>单按钮提示。</summary>
+    public static void Info(string caption, string text)
+        => MessageBoxW(IntPtr.Zero, text, caption,
+                       MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
 }

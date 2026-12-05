@@ -31,6 +31,7 @@ public sealed class ErfFileSystem : IRemoteFileSystem, ITreeTransfer
     // ── 浏览 / 元数据 / 操作：全部委托 SFTP（行为不变）──────────────────────
     public IReadOnlyList<RemoteEntry> List(string path) => _sftp.List(path);
     public RemoteEntry? Stat(string path) => _sftp.Stat(path);
+    public RemoteEntry? Stat(string path, TimeSpan probeBudget) => _sftp.Stat(path, probeBudget);
     public void SetTimes(string path, DateTime utcLastWrite) => _sftp.SetTimes(path, utcLastWrite);
     public int? ProbeServerUtcOffset() => _sftp.ProbeServerUtcOffset();
     public void Delete(string path) => _sftp.Delete(path);

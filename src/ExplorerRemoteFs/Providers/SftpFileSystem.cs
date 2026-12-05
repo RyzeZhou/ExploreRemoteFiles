@@ -529,55 +529,109 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         }
     }
 
-    public RemoteEntry? Stat(string path)
+    /// <summary>正常 Stat：链接跟随用连接自身的 OperationTimeout（15s）。</summary>
+    public RemoteEntry? Stat(string path) => StatCore(path, null);
+
+    /// <summary>带预算的 Stat：双击前"这个链接到底能不能打开"的快判（见接口注释）。</summary>
+    public RemoteEntry? Stat(string path, TimeSpan probeBudget) => StatCore(path, probeBudget);
+
+    private RemoteEntry? StatCore(string path, TimeSpan? probeBudget)
     {
+        long t0 = Environment.TickCount64;
         lock (_metaLock)
         {
             EnsureConnected();
             if (_client is null) return null;
 
-            SftpFileAttributes a;
-            try { a = _client.GetAttributes(path); }
-            catch (SftpPathNotFoundException) { return null; }
-
-            EnsureServerOffset();
-            bool isDir = a.IsDirectory;
-            bool isLink = a.IsSymbolicLink;
-            bool dangling = false;
-            bool unresolved = false;
-            // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
-            // 区别在于 Stat 是"用户主动等我一个结果"，所以用正常超时（15s）而不是列表那 600ms；
-            // 等不到要如实回答"问不出来"（unresolved），不能谎报成断链。
-            if (isLink)
+            // 预算要罩住**两次**调用，不只是跟随那一次。
+            // 实测（2026-12-05，WSL-ERF:/home/zhou/AI_work/AIprotein/冷盘归档）：
+            // 第一次 GetAttributes 就要 9.4 秒 —— SSH.NET 发的是跟随语义的 STAT，
+            // 服务器在 lstat 阶段就卡在那块没挂上的盘上。只给"跟随"设预算等于没设：
+            // 用户双击后仍要干等十几秒。普通文件这一趟是 0ms，所以预算不影响正常路径。
+            var savedTimeout = _client.OperationTimeout;
+            if (probeBudget is { } budget) _client.OperationTimeout = budget;
+            try
             {
-                try { isDir = _client.GetAttributes(path).IsDirectory; }
-                catch (SshOperationTimeoutException) { unresolved = true; }
-                catch { dangling = true; }
+                SftpFileAttributes a;
+                try { a = _client.GetAttributes(path); }
+                catch (SftpPathNotFoundException) { return null; }
+                catch (SshOperationTimeoutException)
+                {
+                    // 连"这是什么"都问不出来。如实报未解析，不谎报成文件、也不判成断链：
+                    // 双击路径据此把决定权交给用户（open -> 问一句 -> 才用 15s 去等）。
+                    return UnresolvedEntry(path);
+                }
+                long t1 = Environment.TickCount64;
+
+                EnsureServerOffset();
+                long t2 = Environment.TickCount64;
+                bool isDir = a.IsDirectory;
+                bool isLink = a.IsSymbolicLink;
+                bool dangling = false;
+                bool unresolved = false;
+                // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
+                // 默认用正常超时（15s）——"用户主动等我一个结果"配得上这个等待；
+                // 双击前的快判则传 budget 进来（见上）。
+                if (isLink)
+                {
+                    try { isDir = _client.GetAttributes(path).IsDirectory; }
+                    catch (SshOperationTimeoutException) { unresolved = true; }
+                    catch { dangling = true; }
+                }
+                string trimmed = path.TrimEnd('/');
+                if (Environment.GetEnvironmentVariable("ERF_STAT_TRACE") == "1")
+                {
+                    try
+                    {
+                        File.AppendAllText(Path.Combine(Path.GetTempPath(), "rfs-open.log"),
+                            $"STAT '{path}' lstat={t1 - t0}ms offset={t2 - t1}ms follow={Environment.TickCount64 - t2}ms budget={probeBudget?.TotalMilliseconds ?? 15000:N0}{Environment.NewLine}");
+                    }
+                    catch { }
+                }
+                int slash = trimmed.LastIndexOf('/');
+
+                return new RemoteEntry
+                {
+                    Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
+                    Path = path,
+                    IsDirectory = isDir,
+                    IsSymlink = isLink,
+                    SymlinkDangling = dangling,
+                    SymlinkUnresolved = unresolved,
+                    Mode = FormatMode(a, isDir, isLink),
+                    Owner = LookupUser(a.UserId),
+                    Group = LookupGroup(a.GroupId),
+                    Uid = a.UserId,
+                    Gid = a.GroupId,
+                    Size = (long)a.Size,
+                    // 与 List 走同一条归一：SSH.NET 的时间戳实测是"本地时间的字面值"，
+                    // 这里若直接用会让同一条链路出现两种结果。
+                    LastWriteTime = ToUtc(a.LastWriteTime),
+                    ServerUtcOffsetMinutes = ServerOffsetMinutes,
+                    SymlinkTarget = null
+                };
             }
-            string trimmed = path.TrimEnd('/');
-            int slash = trimmed.LastIndexOf('/');
-
-            return new RemoteEntry
+            finally
             {
-                Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
-                Path = path,
-                IsDirectory = isDir,
-                IsSymlink = isLink,
-                SymlinkDangling = dangling,
-                SymlinkUnresolved = unresolved,
-                Mode = FormatMode(a, isDir, isLink),
-                Owner = LookupUser(a.UserId),
-                Group = LookupGroup(a.GroupId),
-                Uid = a.UserId,
-                Gid = a.GroupId,
-                Size = (long)a.Size,
-                // 与 List 走同一条归一：SSH.NET 的时间戳实测是"本地时间的字面值"，
-                // 这里若直接用会让同一条链路出现两种结果。
-                LastWriteTime = ToUtc(a.LastWriteTime),
-                ServerUtcOffsetMinutes = ServerOffsetMinutes,
-                SymlinkTarget = null
-            };
+                if (_client is not null) _client.OperationTimeout = savedTimeout;
+            }
         }
+    }
+
+    /// <summary>连属性都问不出来时的兜底条目：名字/路径确定，类型未知。</summary>
+    private static RemoteEntry UnresolvedEntry(string path)
+    {
+        string trimmed = path.TrimEnd('/');
+        int slash = trimmed.LastIndexOf('/');
+        return new RemoteEntry
+        {
+            Name = slash >= 0 ? trimmed[(slash + 1)..] : trimmed,
+            Path = path,
+            IsSymlink = true,          // 只有链接会这样卡住；标上让双击去问，而不是直接下载
+            SymlinkUnresolved = true,
+            Uid = -1,
+            Gid = -1
+        };
     }
 
     public void SetTimes(string path, DateTime utcLastWrite)
