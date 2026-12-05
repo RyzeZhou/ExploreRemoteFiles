@@ -11,11 +11,14 @@
     <InvariantGlobalization>true</InvariantGlobalization>
 
     <!-- 单文件自包含：目标机不一定装了 .NET；压缩避免给安装包再添 70MB。
-         不用 PublishTrimmed —— JsonDocument 虽然不依赖反射，但裁剪的收益不值得冒风险。 -->
+         允许裁剪：本程序只用 JsonDocument 手工取字段与 Registry/P-Invoke，完全没有反射，
+         所以裁剪安全（早期用 JsonSerializer 时会触发 IL2026，已改掉）。 -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
   </PropertyGroup>
 
 </Project>

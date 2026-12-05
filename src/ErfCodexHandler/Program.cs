@@ -24,7 +24,6 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace ErfCodexHandler;
@@ -68,29 +67,30 @@ internal static class Program
             return ExitBadInput;
         }
 
-        Payload? payload;
-        try
-        {
-            payload = JsonSerializer.Deserialize<Payload>(json, JsonOptions);
-        }
-        catch (JsonException)
+        Request? request = TryParseRequest(json);
+        if (request is null)
         {
             Log("result=bad-json");
             Ui.Error("请求不是有效的 JSON，无法解析。\n\n请在 Codex 里重新选择「易远传」；若仍失败，可能是客户端的处理器配置有误。");
             return ExitBadInput;
         }
 
-        HostConfig? host = payload?.HostConfig;
-        if (host is null || !string.Equals(host.Kind, "ssh", StringComparison.OrdinalIgnoreCase))
+        if (!request.HasHost)
         {
-            Log("result=not-ssh kind=" + (host?.Kind ?? "null"));
-            Ui.Error(host is null
-                ? "请求里没有主机信息，无法判断该用哪个易远传站点。\n\n请在远程目录所属的 SSH 会话里打开这个链接。"
-                : "这是本地会话（kind = " + host.Kind + "），没有 SSH 主机信息。\n\n易远传只处理远程目录链接，请在对应的 SSH 会话里打开。");
+            Log("result=no-host");
+            Ui.Error("请求里没有主机信息，无法判断该用哪个易远传站点。\n\n请在远程目录所属的 SSH 会话里打开这个链接。");
             return ExitBadInput;
         }
 
-        string alias = (host.Ssh?.SshAlias ?? string.Empty).Trim();
+        if (!string.Equals(request.Kind, "ssh", StringComparison.OrdinalIgnoreCase))
+        {
+            Log("result=not-ssh kind=" + (request.Kind ?? "null"));
+            Ui.Error("这是本地会话（kind = " + (request.Kind ?? "缺失") + "），没有 SSH 主机信息。\n\n"
+                     + "易远传只处理远程目录链接，请在对应的 SSH 会话里打开。");
+            return ExitBadInput;
+        }
+
+        string alias = (request.SshAlias ?? string.Empty).Trim();
         if (alias.Length == 0)
         {
             Log("result=no-alias");
@@ -98,7 +98,7 @@ internal static class Program
             return ExitBadInput;
         }
 
-        string remotePath = payload!.RemotePath ?? string.Empty;
+        string remotePath = request.RemotePath ?? string.Empty;
         if (!IsUsableRemotePath(remotePath, out string why))
         {
             Log("result=bad-remote alias=" + alias);
@@ -172,10 +172,68 @@ internal static class Program
 
     // ── 入参 ────────────────────────────────────────────────────────────────
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    /// <summary>
+    /// 手工按字段取值而不是 JsonSerializer 反序列化：后者依赖反射，单文件裁剪会把它剪掉
+    /// （IL2026）。这里只用 JsonDocument，零反射，裁剪安全。
+    /// </summary>
+    private static readonly JsonDocumentOptions DocOptions = new()
     {
-        PropertyNameCaseInsensitive = true,
+        AllowTrailingCommas = true,
+        CommentHandling = JsonCommentHandling.Skip,
     };
+
+    private sealed record Request(bool HasHost, string? Kind, string? SshAlias, string? RemotePath);
+
+    private static Request? TryParseRequest(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json, DocOptions);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+
+            string? remote = ReadString(root, "remotePath");
+            JsonElement? host = Child(root, "hostConfig");
+            if (host is null) return new Request(false, null, null, remote);
+
+            string? kind = ReadString(host.Value, "kind");
+            JsonElement? ssh = Child(host.Value, "ssh_websocket_v0");
+            string? alias = ssh is null ? null : ReadString(ssh.Value, "sshAlias");
+            return new Request(true, kind, alias, remote);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static JsonElement? Child(JsonElement obj, string property)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return null;
+        if (obj.TryGetProperty(property, out var direct) && direct.ValueKind == JsonValueKind.Object)
+            return direct;
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (string.Equals(p.Name, property, StringComparison.OrdinalIgnoreCase)
+                && p.Value.ValueKind == JsonValueKind.Object)
+                return p.Value;
+        }
+        return null;
+    }
+
+    internal static string? ReadString(JsonElement obj, string property)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return null;
+        if (obj.TryGetProperty(property, out var direct) && direct.ValueKind == JsonValueKind.String)
+            return direct.GetString();
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (string.Equals(p.Name, property, StringComparison.OrdinalIgnoreCase)
+                && p.Value.ValueKind == JsonValueKind.String)
+                return p.Value.GetString();
+        }
+        return null;
+    }
 
     private static string ReadStdin()
     {
@@ -299,9 +357,9 @@ internal static class Program
                 var sites = new List<Site>();
                 foreach (var element in doc.RootElement.EnumerateArray())
                 {
-                    string? name = ReadString(element, "Name");
+                    string? name = Program.ReadString(element, "Name");
                     if (string.IsNullOrWhiteSpace(name)) continue;
-                    sites.Add(new Site(name, ReadString(element, "SshHostAlias")));
+                    sites.Add(new Site(name, Program.ReadString(element, "SshHostAlias")));
                 }
                 return sites;
             }
@@ -312,20 +370,6 @@ internal static class Program
             }
         }
 
-        /// <summary>先按原样取，再退化到不区分大小写——配置文件由客户端写入，键名应稳定。</summary>
-        private static string? ReadString(JsonElement obj, string property)
-        {
-            if (obj.ValueKind != JsonValueKind.Object) return null;
-            if (obj.TryGetProperty(property, out var direct) && direct.ValueKind == JsonValueKind.String)
-                return direct.GetString();
-            foreach (var p in obj.EnumerateObject())
-            {
-                if (string.Equals(p.Name, property, StringComparison.OrdinalIgnoreCase)
-                    && p.Value.ValueKind == JsonValueKind.String)
-                    return p.Value.GetString();
-            }
-            return null;
-        }
     }
 
     internal static class ClientLocator
@@ -428,36 +472,6 @@ internal static class Program
             }
         }
     }
-}
-
-// ── Codex 请求模型（只取需要的字段；其余字段一律忽略）─────────────────────
-
-/// <summary>
-/// 实测请求形状：target / appPath / location / path / remotePath / remoteWorkspaceRoot / hostConfig。
-/// path 是 Windows 反斜杠形式，不能用来反推远程路径，所以刻意不建模。
-/// </summary>
-internal sealed class Payload
-{
-    public string? RemotePath { get; set; }
-    public string? RemoteWorkspaceRoot { get; set; }
-    public HostConfig? HostConfig { get; set; }
-}
-
-internal sealed class HostConfig
-{
-    public string? Kind { get; set; }
-    public string? DisplayName { get; set; }
-    public string? Id { get; set; }
-
-    [JsonPropertyName("ssh_websocket_v0")]
-    public SshInfo? Ssh { get; set; }
-}
-
-internal sealed class SshInfo
-{
-    public string? SshAlias { get; set; }
-    public string? SshHost { get; set; }
-    public int? SshPort { get; set; }
 }
 
 // ── Codex 配置写入口（只改自己那一段）──────────────────────────────────────
