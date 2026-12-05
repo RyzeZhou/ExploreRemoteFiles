@@ -67,7 +67,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=0.2.8.0
+VersionInfoVersion=0.2.9.0
 DefaultDirName={localappdata}\ExplorerRemoteFs
 DefaultGroupName={#AppShortName}
 DisableProgramGroupPage=yes
@@ -124,6 +124,9 @@ Name: "wslagent"; Description: "向 WSL 发行版注入 erf-agent 元数据加�
 ; 这一步完全不碰资源管理器，也不碰 explorer。
 Source: "{#PayloadDir}\cli\*";    DestDir: "{app}\cli";    Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDir}\client\*"; DestDir: "{app}\client"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Codex 桌面客户端的自定义文件处理器（单文件自包含，不依赖 Python）。
+; 它只做一件事：读 stdin JSON → 按 SSH 别名找到唯一站点 → 交给 client 打开 erf: 地址。
+Source: "{#PayloadDir}\codex\*";  DestDir: "{app}\codex";  Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 ; 扩展 DLL 是唯一可能被 explorer 映射着的文件：写它之前先把旧的挪开（删除或改名，见
 ; PrepareDllSlotForInstall）—— 这样"覆盖被占用文件"这个失败模式根本不会出现，也不需要杀 explorer。

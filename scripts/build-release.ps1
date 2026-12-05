@@ -12,7 +12,7 @@ Set-Location "$root\src-cpp\ExplorerDataProviderFtp"
 # 生成器在客户端里（IconTool），所以这一步是"先构建客户端拿到生成器，再导出图标"。
 $iconPath = Join-Path $root 'assets\erf.ico'
 if (-not (Test-Path $iconPath)) {
-    Write-Host '==> 0/4 生成 ERF 图标（assets/erf.ico）'
+    Write-Host '==> 0/5 生成 ERF 图标（assets/erf.ico）'
     & dotnet build (Join-Path $root 'src-client\RemoteFsClient\RemoteFsClient.csproj') -c Debug | Out-Null
     $gen = Join-Path $root 'src-client\RemoteFsClient\bin\Debug\net8.0-windows\RemoteFsClient.exe'
     if (-not (Test-Path $gen)) { throw '编译客户端失败，拿不到图标生成器' }
@@ -20,11 +20,11 @@ if (-not (Test-Path $iconPath)) {
     if (-not (Test-Path $iconPath)) { throw '图标生成失败' }
 }
 
-Write-Host '==> 1/4 Build C++ DLL'
+Write-Host '==> 1/5 Build C++ DLL'
 & powershell -NoProfile -ExecutionPolicy Bypass -File .\compile.ps1 -OutputPath $nativeDll
 if ($LASTEXITCODE -ne 0) { throw 'C++ compile failed' }
 
-Write-Host '==> 2/4 Prepare install directory'
+Write-Host '==> 2/5 Prepare install directory'
 $pkg = Join-Path $distDir 'ExplorerRemoteFs-win-x64'
 $cliOut = Join-Path $pkg 'cli'
 $clientOut = Join-Path $pkg 'client'
@@ -55,16 +55,25 @@ foreach ($f in 'install-agent.ps1', 'uninstall-agent.ps1') {
     }
 }
 
-Write-Host '==> 3/4 Publish CLI (self-contained win-x64)'
+Write-Host '==> 3/5 Publish CLI (self-contained win-x64)'
 & dotnet publish (Join-Path $root 'src\ExplorerRemoteFs.Cli\ExplorerRemoteFs.Cli.csproj') -c Release -r win-x64 --self-contained true -o $cliOut
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $cliOut 'ExplorerRemoteFs.Cli.exe'))) {
     throw 'CLI publish failed or ExplorerRemoteFs.Cli.exe is missing'
 }
 
-Write-Host '==> 4/4 Publish GUI client (self-contained win-x64)'
+Write-Host '==> 4/5 Publish GUI client (self-contained win-x64)'
 & dotnet publish (Join-Path $root 'src-client\RemoteFsClient\RemoteFsClient.csproj') -c Release -r win-x64 --self-contained true -o $clientOut
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $clientOut 'RemoteFsClient.exe'))) {
     throw 'GUI publish failed or RemoteFsClient.exe is missing'
+}
+
+Write-Host '==> 5/5 Publish Codex handler (single-file, self-contained)'
+# Codex 桌面客户端的自定义文件处理器：读 stdin JSON → 按 SSH 别名找到唯一站点 → erf: 导航。
+# 单文件自包含，目标机不需要装 .NET；不能是控制台程序（每次点链接都会闪黑框）。
+$codexOut = Join-Path $pkg 'codex'
+& dotnet publish (Join-Path $root 'src\ErfCodexHandler\ErfCodexHandler.csproj') -c Release -r win-x64 --self-contained true -o $codexOut
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $codexOut 'ErfCodexHandler.exe'))) {
+    throw 'Codex handler publish failed or ErfCodexHandler.exe is missing'
 }
 
 Write-Host "DONE: $pkg"

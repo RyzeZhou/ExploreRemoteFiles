@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- WinExe：被 Codex 每次调用时不能闪控制台黑框；错误用 MessageBox 报 -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ErfCodexHandler</AssemblyName>
+    <RootNamespace>ErfCodexHandler</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- 单文件自包含：目标机不一定装了 .NET；压缩避免给安装包再添 70MB。
+         不用 PublishTrimmed —— JsonDocument 虽然不依赖反射，但裁剪的收益不值得冒风险。 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+</Project>

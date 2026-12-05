@@ -46,3 +46,6 @@ research/
 # 内容（node_modules / 数据集等）。一律不进仓库 —— 2026-09-27 它没被忽略时，
 # `git add -A` 直接被这堆文件卡死（还有超长路径警告刷屏）。
 tmp/
+
+# Codex 处理器原型：请求记录含主机别名与远程路径，绝不入库
+scripts/codex-handler-probe.jsonl
