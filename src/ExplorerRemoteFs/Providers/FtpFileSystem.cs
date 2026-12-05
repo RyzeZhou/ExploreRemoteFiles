@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using ExplorerRemoteFs.Config;
 using FluentFTP;
 
@@ -11,6 +12,21 @@ public sealed class FtpFileSystem : IRemoteFileSystem
 {
     private readonly ConnectionConfig _config;
     private FtpClient? _client;
+    private readonly object _connLock = new();
+
+    /// <summary>批量下载时**每条工作线程一条独立 FTP 控制连接**。
+    ///
+    /// FluentFTP 的 FtpClient 不是线程安全的：一个 client 同时开多路数据流会互相踩
+    /// PASV/EPSV 协商与控制命令，表现是 "No connection to the server exists"、
+    /// "Failed to get the EPSV port"、连接被服务器重置、甚至另一线程把 client Dispose 掉。
+    /// 2026-12-05 的 wrt 站点诊断包里 38 个文件失败、整批 0/21 就是这个原因：
+    /// 默认 4 路并发共用一个 FtpFileSystem（也就共用一个 _client）。
+    ///
+    /// 官方给的档位就是 Clone()（"Clones the FTP client control connection. Used for
+    /// opening multiple data streams"）。按线程 ID 缓存，一个 worker 处理多个文件时复用
+    /// 同一条连接，避免每个文件都重新登录一次。键是线程 ID 而不是任务 ID：BatchFileRunner
+    /// 为每个 worker 建固定线程，天然一一对应。</summary>
+    private readonly ConcurrentDictionary<int, FtpClient> _transferClients = new();
 
     /// <summary>传输档标记：true = 这个实例专供传输（整目录递归枚举 + 批量下载）。
     /// 与浏览实例的唯一差别是**超时预算**——浏览要快速失败（15s），传输允许慢
@@ -28,6 +44,11 @@ public sealed class FtpFileSystem : IRemoteFileSystem
 
     public void EnsureConnected()
     {
+        // 连接可能被多线程同时用到（批量下载的工作线程 + 浏览线程）。原来的无锁实现
+        // 会出现"A 线程正在用、B 线程 Dispose 掉重建"的竞态，日志里那个
+        // "This FtpClient object has been disposed" 就是这么来的。
+        lock (_connLock)
+        {
         if (_client is { IsConnected: true }) return;
 
         _client?.Dispose();
@@ -61,6 +82,32 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         if (_config.FtpUseUtf8) _client.Encoding = System.Text.Encoding.UTF8;
         _client.Connect();
         Utils.ShellLog.Write($"FTP connected: {DisplayName}; encoding={_client.Encoding.WebName}");
+        }
+    }
+
+    /// <summary>当前线程专用的 FTP 连接（批量下载用）。</summary>
+    private FtpClient TransferClient()
+    {
+        EnsureConnected();
+        var template = _client ?? throw new System.IO.IOException("FTP 客户端未连接");
+        int tid = Environment.CurrentManagedThreadId;
+        var client = _transferClients.GetOrAdd(tid, _ =>
+        {
+            // Clone() 复制配置与凭据但不连接，需要手动 Connect（FluentFTP 文档原话）。
+            // FluentFTP 53 的签名返回基类 BaseFtpClient（Connect 只在 FtpClient 上公开），
+            // 实际对象仍是 FtpClient，这里显式转回来。
+            var clone = (FtpClient)template.Clone();
+            clone.Connect();
+            return clone;
+        });
+        if (!client.IsConnected)
+        {
+            // 长时间批量时服务器可能主动断开空闲控制连接；重连后再用，
+            // 否则 FluentFTP 会抛 "No connection to the server exists"。
+            try { client.Disconnect(); } catch { }
+            client.Connect();
+        }
+        return client;
     }
 
     /// <summary>浏览语义：宽容。读不到就返回空（浏览入口会把 FAIL 提示给 Explorer）。
@@ -348,8 +395,8 @@ public sealed class FtpFileSystem : IRemoteFileSystem
                          CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        EnsureConnected();
-        if (_client is null) return;
+        // 每条工作线程一条独立连接，绝不和别的线程共用 _client（见字段注释）。
+        var client = TransferClient();
         // 取消检查放在进度回调里（FluentFTP 在下载循环中调用它）：抛异常即中断下载，
         // 否则服务侧的取消对一个正在下的大文件完全无效。
         Action<FtpProgress>? fp = p =>
@@ -374,7 +421,7 @@ public sealed class FtpFileSystem : IRemoteFileSystem
             if (localLen > 0)
             {
                 long remoteLen = -1;
-                try { remoteLen = _client.GetFileSize(remotePath); } catch { }
+                try { remoteLen = client.GetFileSize(remotePath); } catch { }
                 if (remoteLen < 0 || localLen < remoteLen)
                     mode = FtpLocalExists.Resume;
             }
@@ -383,7 +430,7 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         FtpStatus result;
         try
         {
-            result = _client.DownloadFile(localPath, remotePath, mode, FtpVerify.None, fp);
+            result = client.DownloadFile(localPath, remotePath, mode, FtpVerify.None, fp);
         }
         catch
         {
@@ -610,6 +657,13 @@ public sealed class FtpFileSystem : IRemoteFileSystem
 
     public void Dispose()
     {
+        // 批量下载的每条工作连接都要关掉，只关主连接会把 clone 留在服务器上挂到超时。
+        foreach (var c in _transferClients.Values)
+        {
+            try { c.Disconnect(); } catch { /* ignore */ }
+            try { c.Dispose(); } catch { /* ignore */ }
+        }
+        _transferClients.Clear();
         try
         {
             _client?.Disconnect();

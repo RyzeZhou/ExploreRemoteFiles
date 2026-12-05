@@ -113,6 +113,12 @@ switch (argv[0].ToLowerInvariant())
     case "open-ask":
         CmdOpenAsk(argv);
         break;
+    case "ftpparallel":
+        CmdFtpParallel(argv);
+        break;
+    case "batchcancel":
+        CmdBatchCancel(argv);
+        break;
     case "dup":
         CmdDup(argv);
         break;
@@ -149,6 +155,9 @@ static void PrintUsage()
           open <spec>           Shell "open" verb: download+launch, or ask when the
                                 item is a symlink whose target cannot be resolved
           open-ask <spec>       Second phase of open: prompt, then resolve (15s)
+          ftpparallel <name> <dir> [count] [localdir]
+                                FTP concurrency regression probe (shared provider, 4 workers)
+          batchcancel            BatchFileRunner cancellation probe (no network)
 
           Remote paths may use the erfwrt: prefix (e.g. erfwrt:/mnt/data/staging),
           same as the GUI address bar. It is stripped internally and exists so
@@ -823,6 +832,96 @@ static void CmdGet(string[] args)
         fs.EnsureConnected();
         DownloadTracked(fs, conn.Name, args[2], args[3]);
         Console.WriteLine($"GET: {args[2]} -> {args[3]}");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"FAIL: {ex.Message}");
+        ProviderFactory.Invalidate(conn.Name);
+        Environment.Exit(2);
+    }
+}
+
+/// <summary>
+/// BatchFileRunner 的取消路径回归探针（不需要网络）。
+///
+/// 旧实现在 body 抛 OperationCanceledException 时内层 finally + 外层 catch 各 Release 一次，
+/// 抛 SemaphoreFullException，把"用户取消"伪装成"批量失败"。这个探针在第 6 个文件处取消，
+/// 断言结果只能是 OperationCanceledException，绝不能是 SemaphoreFullException/AggregateException。
+/// </summary>
+static void CmdBatchCancel(string[] args)
+{
+    using var cts = new CancellationTokenSource();
+    int processed = 0;
+    Exception? caught = null;
+    try
+    {
+        BatchFileRunner.Run(Enumerable.Range(0, 40).ToList(), 4, _ =>
+        {
+            Interlocked.Increment(ref processed);
+            Thread.Sleep(15);
+            if (Volatile.Read(ref processed) >= 6) cts.Cancel();
+            return true;
+        }, null, cts.Token);
+    }
+    catch (Exception ex) { caught = ex; }
+
+    string verdict = caught is null ? "none" : caught.GetType().Name;
+    Console.WriteLine($"BATCHCANCEL processed={processed} exception={verdict}");
+    // 取消本身是预期结果；SemaphoreFullException / AggregateException 说明槽位记账坏了。
+    bool ok = caught is null || caught is OperationCanceledException;
+    if (!ok) Environment.Exit(1);
+}
+
+/// <summary>
+/// FTP 批量下载的并发回归探针：从**一个**目录里取前 N 个小文件，用**同一个**
+/// ProviderFactory.CreateForTransfer 实例并发下载（这就是 FetchDirAsync / getr 的形状）。
+///
+/// 2026-12-05 的故障：FluentFTP 的 FtpClient 不是线程安全的，4 个 worker 共用一个 client
+/// 会互相踩数据连接协商，报 "No connection to the server exists" / EPSV / 连接被重置，
+/// 整批 0/21。修法是 FTP 按线程 Clone() 独立连接（见 FtpFileSystem._transferClients）。
+/// 这个命令不递归、只下顶层小文件，几秒就能验证修复，且不会碰远端数据。
+/// </summary>
+static void CmdFtpParallel(string[] args)
+{
+    if (args.Length < 3) { PrintUsage(); return; }
+    var conn = Find(args[1]);
+    string remoteDir = args[2];
+    if (remoteDir.StartsWith("erfwrt:", StringComparison.OrdinalIgnoreCase)) remoteDir = remoteDir[7..];
+    int count = args.Length >= 4 && int.TryParse(args[3], out int n) && n > 0 ? n : 8;
+    string localDir = args.Length >= 5 ? args[4] : Path.Combine(Path.GetTempPath(), "erf-ftppar-" + Guid.NewGuid().ToString("N")[..8]);
+    Directory.CreateDirectory(localDir);
+
+    try
+    {
+        using var fs = ProviderFactory.CreateForTransfer(conn);
+        fs.EnsureConnected();
+        var files = fs.ListStrict(remoteDir)
+            .Where(e => !e.IsDirectory && !e.IsSymlink && e.Size > 0 && e.Size < 2_000_000)
+            .Take(count)
+            .Select(e => (Remote: e.Path, Local: Path.Combine(localDir, e.Name)))
+            .ToList();
+        if (files.Count == 0) { Console.Error.WriteLine("FAIL: 目录里没有符合条件的小文件"); Environment.Exit(2); return; }
+
+        int ok = 0;
+        var errors = new List<string>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        BatchFileRunner.Run(files, Math.Min(4, files.Count), f =>
+        {
+            try
+            {
+                fs.Download(f.Remote, f.Local);
+                Interlocked.Increment(ref ok);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lock (errors) errors.Add(Path.GetFileName(f.Remote) + ": " + ex.Message);
+                return false;
+            }
+        });
+        Console.WriteLine($"FTPPAR ok={ok}/{files.Count} errors={errors.Count} elapsed={sw.ElapsedMilliseconds}ms local={localDir}");
+        foreach (var e in errors.Take(5)) Console.Error.WriteLine("  FAIL " + e);
+        if (ok != files.Count) Environment.Exit(1);
     }
     catch (Exception ex)
     {

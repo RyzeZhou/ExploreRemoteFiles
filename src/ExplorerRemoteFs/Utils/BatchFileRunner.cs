@@ -56,17 +56,23 @@ public static class BatchFileRunner
         var slots = new SemaphoreSlim(par, par);
         void Worker()
         {
-            try
+            // 槽位在"拿到之后"配对的 finally 里释放：**每个文件一拿一还**。
+            // 原实现内层 finally 与外层 catch 各 Release 一次：body 抛 OperationCanceledException
+            // （用户取消、暂停）时两次都走到，第二次直接 SemaphoreFullException —— 把"用户取消"
+            // 伪装成"批量失败"，和已失败的槽位叠加后整批 0/26460（2026-12-05 wrt 站点实测 4 次）。
+            // 另一个漏点：拿槽位之前 token 就取消时，旧 catch 会凭空 Release 一个没拿过的槽位。
+            // 注意：释放必须发生在**每个文件的循环内**，不能挪到 worker 退出时 —— 那样 par 个
+            // worker 各占一个槽位后，回去抢下一个槽位就互相等死（本次实测卡在第 5 个文件）。
+            while (true)
             {
-                while (true)
+                // Wait(0) 不可取消 → 用短轮询（与 SiteGate.Acquire 同一手法）。
+                // 取消优先于取下一个任务：已排队的文件不该在取消后还启动。
+                token.ThrowIfCancellationRequested();
+                while (!slots.Wait(100)) token.ThrowIfCancellationRequested();
+                try
                 {
-                    // Wait(0) 不可取消 → 用短轮询（与 SiteGate.Acquire 同一手法）。
-                    // 取消优先于取下一个任务：已排队的文件不该在取消后还启动。
-                    token.ThrowIfCancellationRequested();
-                    while (!slots.Wait(100)) token.ThrowIfCancellationRequested();
-
                     int i = Interlocked.Increment(ref next);
-                    if (i >= items.Count) { slots.Release(); return; }
+                    if (i >= items.Count) return;   // 配对 finally 归还槽位后退出
                     try
                     {
                         if (body(items[i])) Interlocked.Increment(ref succeeded);
@@ -74,15 +80,12 @@ public static class BatchFileRunner
                     finally
                     {
                         onProgress?.Invoke(Volatile.Read(ref succeeded));
-                        slots.Release();
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // 取消：释放槽位（外层 finally 还要用），把异常原样抛给调用方。
-                slots.Release();
-                throw;
+                finally
+                {
+                    slots.Release();
+                }
             }
         }
 
