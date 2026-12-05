@@ -42,6 +42,7 @@ public partial class AppSettingsWindow : Window
         TimeDisplayBox.SelectedValue = AppSettings.NormalizeTimeDisplayMode(Settings.TimeDisplayMode);
         ApplyLanguage();
         LoadWslFlags();
+        LoadOtherPage();
         RefreshAssocStatus();
         NavList.SelectedIndex = 0;   // 触发 OnNavChanged
     }
@@ -154,6 +155,24 @@ public partial class AppSettingsWindow : Window
         WslAgentStateText.Text = Ui.IsEnglish
             ? "Three separate facts: binary present in the distro · Windows-side token configured · actually reachable. Any one missing means no acceleration, but the fix differs."
             : "分开看三件事：发行版内有没有那个二进制 · Windows 侧有没有配好令牌 · 现在连不连得通。缺任何一个都是「没有加速」，但处置方法完全不同。";
+
+        // ── 其他（开机自启 / Codex 集成）────────────────────────────────
+        NavOther.Content = Ui.IsEnglish ? "Other" : "其他";
+        OtherHintText.Text = Ui.IsEnglish
+            ? "Switches that decide how the program talks to the system and to other apps. They are not tied to any single site."
+            : "这些开关决定程序怎么和系统、和别的软件打交道，与具体站点无关。";
+        StartupCheck.Content = Ui.IsEnglish ? "Start the background service at sign-in" : "登录时自动启动常驻服务";
+        StartupHint.Text = Ui.IsEnglish
+            ? "Writes the same per-user Run entry the installer uses, pointing at this very executable. Turn it off if you only open the app by hand."
+            : "写的就是安装包用的那条当前用户启动项，指向正在运行的这一个程序。只在手动打开时才想用它，可以关掉。";
+        CodexHeader.Text = Ui.IsEnglish ? "Codex desktop integration" : "Codex 桌面版集成";
+        CodexCheck.Content = Ui.IsEnglish
+            ? "Add “易远传” to the Open in menu of Codex"
+            : "在 Codex 的「打开方式」里加入「易远传」";
+        CodexHint.Text = Ui.IsEnglish
+            ? "Adds only its own block ([desktop.custom_file_handlers.erf]) to %USERPROFILE%\\.codex\\config.toml and leaves everything else untouched. Takes effect after Codex is restarted. The switch acts immediately — it is not deferred to Save."
+            : "只往 %USERPROFILE%\\.codex\\config.toml 里加自己那一段（[desktop.custom_file_handlers.erf]），其余配置一字不动。重启 Codex 后生效。这个开关点一下就执行，不等「保存」。";
+        CodexRefreshButton.Content = Ui.IsEnglish ? "Re-check" : "重新检测";
 
         ExplorerLanguageLabel.Text = Ui.T("ExplorerLanguage"); ServiceLanguageLabel.Text = Ui.T("ServiceLanguage");
         DefaultViewLabel.Text = Ui.IsEnglish ? "Default view" : "默认视图";
@@ -376,6 +395,85 @@ public partial class AppSettingsWindow : Window
         finally { WslInstallButton.IsEnabled = true; }
     }
 
+    // ── 其他：开机自启 / Codex 集成 ────────────────────────────────────────
+    // Codex 那个开关是"点一下就执行"，不是"保存才执行"：它要起一个外部进程，用户需要
+    // 当场看见结果。失败就把勾选回滚 —— 界面上不能留一个和磁盘不符的假状态。
+    private bool _codexSuppress;
+
+    private void LoadOtherPage()
+    {
+        try { StartupCheck.IsChecked = SelfIntegration.IsStartupEnabled(); }
+        catch { StartupCheck.IsChecked = false; }
+        RefreshCodexState();
+    }
+
+    private void RefreshCodexState()
+    {
+        bool available = SelfIntegration.CodexHandlerAvailable;
+        var (configExists, registered) = SelfIntegration.ProbeCodex();
+
+        _codexSuppress = true;
+        CodexCheck.IsChecked = registered;
+        // 注册器不在、或这台机器根本没有 Codex 配置时，勾了也只会得到一条错误 —— 直接禁用。
+        CodexCheck.IsEnabled = available && configExists;
+        _codexSuppress = false;
+
+        if (!available)
+        {
+            CodexStateText.Text = (Ui.IsEnglish ? "Register helper not found: " : "找不到注册器：")
+                + SelfIntegration.CodexHandlerPath
+                + (Ui.IsEnglish
+                    ? "\nReinstall Explorer Remote Files, or make sure the codex folder next to client is intact."
+                    : "\n请重新安装易远传，或确认 client 旁边的 codex 文件夹完整。");
+        }
+        else if (!configExists)
+        {
+            CodexStateText.Text = (Ui.IsEnglish ? "No Codex config on this machine: " : "这台机器上没有 Codex 配置：")
+                + SelfIntegration.CodexConfigPath
+                + (Ui.IsEnglish
+                    ? "\nInstall the Codex desktop app and start it once, then come back to this page."
+                    : "\n装上 Codex 桌面版并启动过一次之后，再回到这一页。");
+        }
+        else if (registered)
+        {
+            CodexStateText.Text = (Ui.IsEnglish ? "Registered in " : "已注册到 ") + SelfIntegration.CodexConfigPath
+                + (Ui.IsEnglish ? ". Restart Codex to pick it up." : "。重启 Codex 后生效。");
+        }
+        else
+        {
+            CodexStateText.Text = (Ui.IsEnglish ? "Not registered yet. " : "尚未注册。")
+                + (Ui.IsEnglish ? "Tick the box above to write the block." : "勾上上面的开关就会写入。");
+        }
+    }
+
+    private void OnRefreshCodexClick(object sender, RoutedEventArgs e) => RefreshCodexState();
+
+    private async void OnCodexToggled(object sender, RoutedEventArgs e)
+    {
+        if (_codexSuppress) return;
+
+        bool want = CodexCheck.IsChecked == true;
+        CodexCheck.IsEnabled = false;
+        CodexRefreshButton.IsEnabled = false;
+        CodexStateText.Text = want
+            ? (Ui.IsEnglish ? "Registering…" : "正在注册…")
+            : (Ui.IsEnglish ? "Removing…" : "正在取消注册…");
+
+        var (ok, message) = await System.Threading.Tasks.Task.Run(() => SelfIntegration.SetCodexRegistered(want));
+
+        CodexRefreshButton.IsEnabled = true;
+        if (!ok)
+        {
+            _codexSuppress = true;
+            CodexCheck.IsChecked = !want;   // 回滚，如实反映"没做成"
+            _codexSuppress = false;
+            CodexCheck.IsEnabled = true;
+            CodexStateText.Text = message;
+            return;
+        }
+        RefreshCodexState();   // 回读磁盘，别只信自己的意图
+    }
+
     private void OnNavChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SectionGeneral is null) return;   // XAML 还没加载完
@@ -384,6 +482,7 @@ public partial class AppSettingsWindow : Window
         SectionDownload.Visibility = NavList.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
         SectionAssoc.Visibility = NavList.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
         SectionWsl.Visibility = NavList.SelectedIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
+        SectionOther.Visibility = NavList.SelectedIndex == 5 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnBrowse(object sender, RoutedEventArgs e)
@@ -663,6 +762,18 @@ public partial class AppSettingsWindow : Window
         Settings.SizeFormat = (SizeFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "auto";
         Settings.TimeDisplayMode = (TimeDisplayBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "local";
         Settings.Terminal = AppSettings.NormalizeTerminal((TerminalBox.SelectedItem as ComboBoxItem)?.Tag as string);
+        // 「其他」页里只有开机自启需要随保存落盘（Codex 开关自己即时执行）。
+        // 单独 try：注册表被策略锁住时不该连累其它设置一起保存失败。
+        try
+        {
+            SelfIntegration.SetStartupEnabled(StartupCheck.IsChecked == true);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                (Ui.IsEnglish ? "Could not update the sign-in startup entry: " : "开机自启设置失败：") + ex.Message,
+                Ui.IsEnglish ? "Settings" : "设置", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
         try
         {
             Settings.Save();

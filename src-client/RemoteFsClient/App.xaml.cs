@@ -74,6 +74,20 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // 「其他设置」页的后端自检：启动项格式 + Codex 注册器路径 + 注册状态一致性。
+        if (e.Args.Any(a => string.Equals(a, "--integration-selftest", StringComparison.OrdinalIgnoreCase)))
+        {
+            Shutdown(IntegrationSelfTest.Run());
+            return;
+        }
+
+        // 设置窗口结构自检：构造窗口 + 逐页切换，验证页签与控件都挂上了。
+        if (e.Args.Any(a => string.Equals(a, "--settings-selftest", StringComparison.OrdinalIgnoreCase)))
+        {
+            Shutdown(SettingsSelfTest.Run());
+            return;
+        }
+
         int iconArg = Array.FindIndex(e.Args, a => string.Equals(a, "--make-icon", StringComparison.OrdinalIgnoreCase));
         if (iconArg >= 0)
         {

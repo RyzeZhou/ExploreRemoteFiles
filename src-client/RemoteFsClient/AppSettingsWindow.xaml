@@ -17,6 +17,7 @@
             <ListBoxItem x:Name="NavDownload" Padding="10,7"/>
             <ListBoxItem x:Name="NavAssoc" Padding="10,7"/>
             <ListBoxItem x:Name="NavWsl" Padding="10,7"/>
+            <ListBoxItem x:Name="NavOther" Padding="10,7"/>
         </ListBox>
 
         <!-- 右：具体设置 -->
@@ -181,6 +182,22 @@
                              Height="150" IsReadOnly="True" TextWrapping="Wrap"
                              VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
                 </Grid>
+            </StackPanel>
+
+            <!-- 其他：不属于某条通道，但决定"程序怎么和系统/别的软件打交道"。
+                 这两项以前只能靠安装包勾选项或手工跑命令行，装完之后就没有入口了。 -->
+            <StackPanel x:Name="SectionOther" Visibility="Collapsed">
+                <TextBlock x:Name="OtherHintText" TextWrapping="Wrap" Foreground="#666"/>
+                <CheckBox x:Name="StartupCheck" Margin="0,18,0,0"/>
+                <TextBlock x:Name="StartupHint" TextWrapping="Wrap" Foreground="#666" Margin="20,4,0,0"/>
+                <Separator Margin="0,18"/>
+                <TextBlock x:Name="CodexHeader" FontWeight="Bold"/>
+                <CheckBox x:Name="CodexCheck" Margin="0,10,0,0"
+                          Checked="OnCodexToggled" Unchecked="OnCodexToggled"/>
+                <TextBlock x:Name="CodexHint" TextWrapping="Wrap" Foreground="#666" Margin="20,4,0,0"/>
+                <TextBlock x:Name="CodexStateText" TextWrapping="Wrap" Foreground="#444" Margin="0,10,0,0"/>
+                <Button x:Name="CodexRefreshButton" Click="OnRefreshCodexClick" Padding="14,5"
+                        HorizontalAlignment="Left" Margin="0,10,0,0"/>
             </StackPanel>
 
             <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">

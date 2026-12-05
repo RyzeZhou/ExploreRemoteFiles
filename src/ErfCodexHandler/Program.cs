@@ -487,6 +487,7 @@ internal static class CodexConfig
         string block =
             Header + Environment.NewLine +
             "label = \"易远传\"" + Environment.NewLine +
+            "icon = " + IconToml() + Environment.NewLine +
             "command = " + QuoteToml(exe) + Environment.NewLine +
             "input = \"json_stdin\"" + Environment.NewLine +
             "supports_ssh = true" + Environment.NewLine;
@@ -536,6 +537,19 @@ internal static class CodexConfig
         Program.Log("result=unregister-ok");
         Program.Ui.Info("已取消注册（只删除了「易远传」这一段）：\n" + path + "\n\n重启 Codex 桌面客户端后生效。");
         return Program.ExitOk;
+    }
+
+    /// <summary>
+    /// config.toml 的 icon 是**必填项**（Codex 文档：应用内置图标 / data: URL / file: URI /
+    /// 本地图片绝对路径）。以前这里抄了示例的 apps/vscode.png —— 图标不对，而且它只是
+    /// 恰好存在；换成易远传自己的 erf-icon.png，与本程序同目录、随安装包部署。
+    /// 万一只拷走了 exe 而漏了图标，退回内置图标：宁可图标丑，也不能让整段处理器配置
+    /// 因为缺字段被客户端忽略（那正是"菜单里看不到易远传"的直接原因）。
+    /// </summary>
+    private static string IconToml()
+    {
+        string local = Path.Combine(AppContext.BaseDirectory, "erf-icon.png");
+        return QuoteToml(File.Exists(local) ? local : "apps/vscode.png");
     }
 
     private static string ResolveConfigPath(string[] args)

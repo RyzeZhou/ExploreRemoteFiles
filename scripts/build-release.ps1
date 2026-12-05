@@ -76,4 +76,9 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $codexOut 'E
     throw 'Codex handler publish failed or ErfCodexHandler.exe is missing'
 }
 
+# 处理器写进 config.toml 的 icon 是这个文件（本地图片绝对路径，Codex 文档支持的写法）。
+# 它必须和 exe 同目录 —— 注册器按 AppContext.BaseDirectory 找，找不到就退回内置图标。
+$codexIcon = Join-Path $codexOut 'erf-icon.png'
+Copy-Item -LiteralPath (Join-Path $root 'assets\erf-256.png') -Destination $codexIcon -Force
+
 Write-Host "DONE: $pkg"
