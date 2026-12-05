@@ -1819,10 +1819,107 @@ static BOOL ErfWslUncPath(PCWSTR siteName, PCWSTR linuxPath, PWSTR out, UINT cch
     return SUCCEEDED(StringCchPrintfW(out, cch, L"\\\\wsl.localhost\\%s%s", s->host, flat));
 }
 
+// ── 未解析的符号链接：双击时的"问一句" ─────────────────────────────────────
+// 背景（2026-12-05）：目录里有个链接指向另一块没挂上的盘，跟随 STAT 要等十几秒。
+// 现在列表阶段只给 250ms 预算，判不出来就先当文件显示（fUnresolved=1）。
+// 用户双击这种条目时**绝不能走下载** —— WinSCP 走的就是那条路：同步等十几秒，
+// 然后弹"一般错误（服务器返回的错误消息：Failure）"，既没说清是链接，也没给选择。
+//
+// 这里的口径：把选择权交给用户。后台线程问一句"要不要继续解析"，Explorer 线程立刻返回
+//（所以不会阻塞 Explorer 的通道）；选"是"就按正常超时去问服务，问到目录就直接导航。
+struct UnresolvedLinkPrompt
+{
+    WCHAR site[64];
+    WCHAR folder[600];
+    WCHAR name[MAX_PATH];
+};
+
+static DWORD WINAPI UnresolvedLinkPromptProc(LPVOID param)
+{
+    UnresolvedLinkPrompt *p = (UnresolvedLinkPrompt *)param;
+    WCHAR full[700];
+    JoinPath(p->folder, p->name, full, ARRAYSIZE(full));
+
+    WCHAR msg[1400];
+    StringCchPrintfW(msg, ARRAYSIZE(msg),
+        L"「%s」是符号链接，目标暂时解析不出来。\n\n"
+        L"常见原因：它指向的磁盘/挂载点没有挂上，或者那块存储暂时没有响应。\n\n"
+        L"要继续尝试解析吗？最多等 20 秒；选「否」不会做任何操作。",
+        p->name);
+    int answer = MessageBoxW(NULL, msg, L"易远传",
+                             MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON1 | MB_SETFOREGROUND);
+    if (answer != IDYES) { delete p; return 0; }
+
+    std::string reply;
+    BOOL ok = FtpBridgeResolve(p->site, full, reply, 25000);
+    ProbeLog(L"[DBLCLK] unresolved symlink resolve site='%s' path='%s' bridge=%d reply='%hs'",
+             p->site, full, ok, reply.c_str());
+
+    if (ok && reply.rfind("OK folder", 0) == 0)
+    {
+        // 目标确实是目录：按 erf: 地址导航，和 Codex/右键"在资源管理器中打开"同一条路。
+        WCHAR addr[900];
+        StringCchPrintfW(addr, ARRAYSIZE(addr), L"erf:%s:%s", p->site, full);
+        HINSTANCE h = ShellExecuteW(NULL, L"open", addr, NULL, NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)h <= 32)
+            MessageBoxW(NULL, L"解析成功，但打开这个目录失败了（易远传客户端可能没有在运行）。",
+                        L"易远传", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    }
+    else if (ok && reply.rfind("OK file", 0) == 0)
+    {
+        MessageBoxW(NULL,
+            L"目标已经解析出来了，但它是一个普通文件，不是目录。\n\n"
+            L"直接打开会把它下载到本地 —— 需要的话请再双击一次确认。",
+            L"易远传", MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+    }
+    else if (ok && reply.rfind("OK dangling", 0) == 0)
+    {
+        MessageBoxW(NULL, L"目标不存在：这条链接已经悬空了。\n\n可能是原来的文件/目录被移动或删除。",
+                    L"易远传", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    }
+    else if (ok && reply.rfind("OK unresolved", 0) == 0)
+    {
+        MessageBoxW(NULL,
+            L"还是解析不出来：目标所在的存储一直没有响应。\n\n"
+            L"等那块盘挂上（或存储恢复）再进这个目录就正常了；也可以先用属性页确认链接目标。",
+            L"易远传", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    }
+    else
+    {
+        MessageBoxW(NULL,
+            L"解析失败：常驻服务没有给出明确结果（可能已经退出，或这个站点连不上）。\n\n"
+            L"可以到「设置 → 其他」确认服务在运行，或先在站点里测试连接。",
+            L"易远传", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    }
+    delete p;
+    return 0;
+}
+
+static void PromptUnresolvedLink(PCWSTR site, PCWSTR folder, PCWSTR name)
+{
+    UnresolvedLinkPrompt *p = new (std::nothrow) UnresolvedLinkPrompt{};
+    if (!p) return;
+    StringCchCopyW(p->site, ARRAYSIZE(p->site), site ? site : L"");
+    StringCchCopyW(p->folder, ARRAYSIZE(p->folder), folder ? folder : L"/");
+    StringCchCopyW(p->name, ARRAYSIZE(p->name), name ? name : L"");
+    // 独立线程：这里不能占 Explorer 的调用栈，否则一个慢链接会把整个窗口冻住。
+    HANDLE h = CreateThread(NULL, 0, UnresolvedLinkPromptProc, p, 0, NULL);
+    if (h) CloseHandle(h);
+    else delete p;
+}
+
 static void OpenRemote(HWND hwnd, PCWSTR site, PCWSTR folder, PCWSTR name, BOOL edit)
 {
     (void)hwnd;  // worker-thread messages use a NULL owner (see DownloadJobProc).
     WCHAR full[700]; JoinPath(folder,name,full,ARRAYSIZE(full));
+
+    // 未解析的符号链接：不下载，先问用户要不要继续解析（见上方注释）。
+    if (FtpIsUnresolvedLink(site, folder, name))
+    {
+        ProbeLog(L"[DBLCLK] unresolved symlink '%s' site='%s' -> 交给用户决定", name, site);
+        PromptUnresolvedLink(site, folder, name);
+        return;
+    }
 
     // ── WSL 站点：就地打开（9P），不下载临时副本 ────────────────────────────
     // 开关在 HKCU\Software\ExplorerRemoteFs\WslOpenInPlace（DWORD，缺省 1），

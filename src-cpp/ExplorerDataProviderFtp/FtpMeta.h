@@ -396,6 +396,14 @@ inline BOOL FtpBridgeStat(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG
     return FtpBridgeQuery(L"STAT", site, path, text, timeoutMs);
 }
 
+// 问"这个符号链接到底指向什么"：OK folder / OK file / OK dangling / OK unresolved。
+// 预算是正常超时（20s）而不是列目录那 600ms —— 这是用户点了"继续解析"之后在等答案。
+// 服务侧用独立连接处理，不会挡住同一站点的其它浏览请求。
+inline BOOL FtpBridgeResolve(PCWSTR site, PCWSTR path, std::string &text, ULONGLONG timeoutMs = 20000)
+{
+    return FtpBridgeQuery(L"RESOLVE", site, path, text, timeoutMs);
+}
+
 // Synchronous mutation request to the resident service.  This is used from
 // ITransferSource, where Explorer's IFileOperation must not receive success
 // until the remote deletion is actually complete.  The service owns the
@@ -909,10 +917,31 @@ typedef struct
     // 放在末尾：这个结构体会按 sizeof 直接当 blob 存进磁盘缓存，
     // 加字段后大小变化会让旧 blob 被判为格式不符而丢弃重建（FtpDiskCacheLoad 里有校验）。
     int     serverOffsetMinutes;
+    // 符号链接的目标类型没判定出来（跟随 STAT 超预算，通常是目标在未挂载的盘上）。
+    // 双击这类条目不能下载，要先问用户"继续解析还是取消"（见 OpenRemote）。
+    // 放在结构体末尾：它按 sizeof 直接当 blob 存磁盘缓存，加字段会让旧 blob 失效重建，
+    // 这正是我们要的（旧缓存里没有这个信息，重建一次就好）。
+    BOOL    fUnresolved;
     WCHAR   szOwner[40];
     WCHAR   szGroup[40];
     WCHAR   szName[MAX_PATH];
 } FTPENTRY;
+
+// fwd：定义在后面的缓存区。这里只查**内存**快照，不读磁盘、不发网络 ——
+// 这个判断发生在 Explorer 的同步双击路径上，不能有任何等待。
+inline BOOL FtpCachePeekAll(PCWSTR site, PCWSTR path, std::vector<FTPENTRY> &out, ULONGLONG *ageMsOut);
+
+// 双击前的判断：这个条目是不是"目标类型没判定出来"的符号链接。
+// 是的话不能下载（下载会等十几秒再弹一个含糊的错误），要先问用户是否继续解析。
+inline BOOL FtpIsUnresolvedLink(PCWSTR site, PCWSTR folder, PCWSTR name)
+{
+    std::vector<FTPENTRY> items;
+    ULONGLONG age = 0;
+    if (!FtpCachePeekAll(site, folder, items, &age)) return FALSE;
+    for (auto const &it : items)
+        if (0 == StrCmp(it.szName, name)) return it.fIsSymlink && it.fUnresolved;
+    return FALSE;
+}
 
 struct FtpCacheEntry
 {
@@ -1170,6 +1199,29 @@ inline sqlite3 *FtpDb()
                 if (sqlite3_exec(db, kSchema, NULL, NULL, &err) == SQLITE_OK)
                 {
                     FtpDbSlot() = db; FtpDbStateSlot() = 1;
+                    // ── 结构体布局校验（2026-12-05）─────────────────────────────
+                    // dir_cache 的 items 列是 FTPENTRY 的原始 blob，读的时候只看
+                    // "字节数能被 sizeof 整除"。给结构体加字段后这条判断不够：
+                    // 旧 blob 的条数恰好是新 sizeof 的倍数时，会被**错位解析**，
+                    // 界面上就是一堆乱码文件名（正是我们这轮要消灭的现象）。
+                    // 用 PRAGMA user_version 记住写这块数据时的 sizeof，变了就整表清掉。
+                    {
+                        int stored = 0;
+                        sqlite3_stmt *verSt = NULL;
+                        if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &verSt, NULL) == SQLITE_OK &&
+                            sqlite3_step(verSt) == SQLITE_ROW)
+                            stored = sqlite3_column_int(verSt, 0);
+                        sqlite3_finalize(verSt);
+                        if (stored != (int)sizeof(FTPENTRY))
+                        {
+                            sqlite3_exec(db, "DELETE FROM dir_cache;", NULL, NULL, NULL);
+                            char verSql[64];
+                            StringCchPrintfA(verSql, ARRAYSIZE(verSql), "PRAGMA user_version=%d;", (int)sizeof(FTPENTRY));
+                            sqlite3_exec(db, verSql, NULL, NULL, NULL);
+                            ProbeLog(L"[DB] FTPENTRY 布局变化（sizeof=%d，原 %d），已清空 dir_cache",
+                                     (int)sizeof(FTPENTRY), stored);
+                        }
+                    }
                     FtpLegacyCacheSweep();
                 }
                 else
@@ -2042,9 +2094,9 @@ inline BOOL FtpParseBridgeItems(PCWSTR site, PCWSTR path, const std::string &tex
         // Manual split that KEEPS empty fields. wcstok_s would skip consecutive
         // tabs (e.g. SFTP rows have empty owner/group => "\t\t"), shifting every
         // field index and corrupting the name/uid/gid columns.
-        WCHAR *fields[13] = {}; int nf = 0;
+        WCHAR *fields[14] = {}; int nf = 0;
         WCHAR *p = wide;
-        while (nf < 13)
+        while (nf < 14)
         {
             WCHAR *tab = wcschr(p, L'\t');
             if (tab) *tab = 0;
@@ -2067,6 +2119,9 @@ inline BOOL FtpParseBridgeItems(PCWSTR site, PCWSTR path, const std::string &tex
         item.dwGid = (nf > 11 && fields[11] && fields[11][0]) ? (DWORD)_wtoi64(fields[11]) : 0xFFFFFFFF;
         // 第 13 列（可缺）：服务器时区偏移，-1 = 未探测。老服务只给 12 列，按未探测处理。
         item.serverOffsetMinutes = (nf > 12 && fields[12] && fields[12][0]) ? _wtoi(fields[12]) : -1;
+        // 第 14 列（可缺）：符号链接的目标类型没判定出来（跟随 STAT 超预算）。
+        // 这一位只影响**双击行为**：不下载，先问用户要不要继续解析。老服务没有这列 → 0。
+        item.fUnresolved = (nf > 13 && fields[13] && fields[13][0]) ? (_wtoi(fields[13]) != 0) : FALSE;
         StringCchCopy(item.szName, ARRAYSIZE(item.szName), fields[9]);
     }
     if (text.rfind("FAIL:", 0) == 0) return FALSE;
@@ -2298,7 +2353,10 @@ inline BOOL FtpListingsEqual(const std::vector<FTPENTRY> &a, const std::vector<F
     {
         const FTPENTRY &x = sa[i], &y = sb[i];
         if (StrCmp(x.szName, y.szName) != 0 || x.fIsFolder != y.fIsFolder ||
-            x.dwSize != y.dwSize || x.dwMtime != y.dwMtime || x.dwMode != y.dwMode)
+            x.dwSize != y.dwSize || x.dwMtime != y.dwMtime || x.dwMode != y.dwMode ||
+            // 未解析位也算"内容变了"：后台解析成功后服务会把 0/1 翻转，
+            // 不比较它的话视图会认为"没变化"而一直显示成文件。
+            x.fUnresolved != y.fUnresolved)
             return FALSE;
     }
     return TRUE;

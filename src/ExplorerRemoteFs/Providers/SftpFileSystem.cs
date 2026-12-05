@@ -25,13 +25,29 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     private readonly object _xferLock = new();
 
     /// <summary>
-    /// 判定"符号链接是不是目录"时的跟随 STAT 上限。正常链接几毫秒就回来；目标在
+    /// 进目录时同步判定"符号链接是不是目录"的预算。正常链接几毫秒就回来；目标在
     /// 另一块盘、或挂在不可达的挂载点上时会一直等到 OperationTimeout（15s），
     /// 把整次列目录拖成 20 秒（2026-12-05 实测：AIprotein/冷盘归档 = 19.7s，
-    /// 同目录普通文件 0.37s）。1.5s 拿不到就按"坏链接"处理，宁图标不精确，
-    /// 也不让一个链接卡死整个文件夹。
+    /// 同目录普通文件 0.37s）。
+    ///
+    /// 现在的口径**不是"超时就当坏链接"**，而是"先退化为文件、标记未解析、后台再补"
+    /// （用户 2026-12-05 拍板：决定权交给用户，别替他把链接判死）。250ms 是给局域网
+    /// 正常链接的余量（实测正常链接 1-5ms）；网络更慢可以用环境变量 ERF_SYMLINK_PROBE_MS
+    /// 放大（运维后门），但记住这个预算是**每条慢链接**都要付的。
     /// </summary>
-    private static readonly TimeSpan SymlinkProbeTimeout = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan SymlinkProbeTimeout = ReadSymlinkProbeTimeout();
+
+    private static TimeSpan ReadSymlinkProbeTimeout()
+    {
+        const int DefaultMs = 250;
+        try
+        {
+            string? raw = Environment.GetEnvironmentVariable("ERF_SYMLINK_PROBE_MS");
+            if (int.TryParse(raw, out int ms) && ms >= 50 && ms <= 60000) return TimeSpan.FromMilliseconds(ms);
+        }
+        catch { /* 环境变量读不到就用默认值 */ }
+        return TimeSpan.FromMilliseconds(DefaultMs);
+    }
     private SftpClient? _client;
     private SftpClient? _xferClient;
 
@@ -110,6 +126,10 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                 return result;
             }
 
+            // 一条链接把预算耗光之后，这条连接上可能还挂着一个没回来的响应；继续用它去问
+            // 下一条链接，会把"上一个的迟到应答"当成"这一个的答案"。所以一旦超时就停止探测，
+            // 后面的链接一律按未解析出屏，这次请求结束后再丢弃连接（下次 EnsureConnected 重建）。
+            bool probePoisoned = false;
             foreach (var f in files)
             {
                 if (f.Name is "." or "..") continue;
@@ -117,7 +137,12 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                 var isDir = f.IsDirectory;
                 bool isLink = f.IsSymbolicLink;
                 bool dangling = false;
-                if (isLink)
+                bool unresolved = false;
+                if (isLink && probePoisoned)
+                {
+                    unresolved = true;   // 本轮不再问，交给后台/双击
+                }
+                else if (isLink)
                 {
                     // **链接的 isdir 来自链接自身的 lstat，永远是 false** —— 于是"链接到目录"
                     // 在列里变成一个没有扩展名的普通文件：没有 SFGAO_FOLDER、类型走文件分支、
@@ -136,10 +161,13 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                     }
                     catch (SshOperationTimeoutException)
                     {
-                        dangling = true;   // 目标不可达/极慢：按坏链接处理，不阻塞列表
-                        try { _client.Dispose(); } catch { }
-                        _client = null;
-                        try { EnsureConnected(); } catch { /* 重连失败：后面的条目回落数字 owner */ }
+                        // 预算内问不出来：**不判死**，标记"未解析"先当文件出屏。
+                        // 后台（服务侧）会用一条独立连接以正常超时再试一次，
+                        // 成功就把缓存改回目录；用户双击时也会被问"要不要继续解析"。
+                        // 这里不重连：重连一次 SSH 握手 ~1.3s，比省下的探测还贵，
+                        // 反而让"打开目录"更慢。连接标记为污染，本轮不再用。
+                        unresolved = true;
+                        probePoisoned = true;
                     }
                     catch { dangling = true; /* 断链：保持"文件"，与 Windows 显示坏链接的口径一致 */ }
                     finally
@@ -157,6 +185,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                     IsDirectory = isDir,
                     IsSymlink = f.IsSymbolicLink,
                     SymlinkDangling = dangling,
+                    SymlinkUnresolved = unresolved,
                     Mode = FormatMode(f, isDir, f.IsSymbolicLink),
                     // SSH.NET 只给数字 UserId/GroupId（协议本身就是这样），账户名要自己解析：
                     // 读 /etc/passwd 与 /etc/group 建 uid/gid → 名字 的映射（带缓存），
@@ -172,6 +201,19 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                 });
             }
 
+            if (probePoisoned)
+            {
+                // 迟到响应可能还在路上，这条连接不能再给别人用；下次 EnsureConnected 重建。
+                // Dispose 放到后台：SSH.NET 断开时要等 socket 收尾，实测同步 Dispose 会让
+                // 这次列目录多等约 1 秒（50ms 探测预算 → 1.42s，无链接目录 0.33s）。
+                // 列表内容已经取全，没理由为了关一条连接再拖住一次打开。
+                var dead = _client;
+                _client = null;
+                _ = System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { dead?.Dispose(); } catch { /* ignore */ }
+                });
+            }
             return result;
         }
     }
@@ -502,10 +544,15 @@ public sealed class SftpFileSystem : IRemoteFileSystem
             bool isDir = a.IsDirectory;
             bool isLink = a.IsSymbolicLink;
             bool dangling = false;
+            bool unresolved = false;
             // 与 List 同一条纪律：链接自身 lstat 的 isdir 恒假，要跟随目标才知道它指向目录还是文件。
+            // 区别在于 Stat 是"用户主动等我一个结果"，所以用正常超时（15s）而不是列表那 600ms；
+            // 等不到要如实回答"问不出来"（unresolved），不能谎报成断链。
             if (isLink)
             {
-                try { isDir = _client.GetAttributes(path).IsDirectory; } catch { dangling = true; }
+                try { isDir = _client.GetAttributes(path).IsDirectory; }
+                catch (SshOperationTimeoutException) { unresolved = true; }
+                catch { dangling = true; }
             }
             string trimmed = path.TrimEnd('/');
             int slash = trimmed.LastIndexOf('/');
@@ -517,6 +564,7 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                 IsDirectory = isDir,
                 IsSymlink = isLink,
                 SymlinkDangling = dangling,
+                SymlinkUnresolved = unresolved,
                 Mode = FormatMode(a, isDir, isLink),
                 Owner = LookupUser(a.UserId),
                 Group = LookupGroup(a.GroupId),

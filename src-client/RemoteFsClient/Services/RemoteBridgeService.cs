@@ -530,6 +530,42 @@ public sealed class RemoteBridgeService : IDisposable
             return;
         }
 
+        // RESOLVE：跟随符号链接问"目标是目录 / 文件 / 还是问不出来"。
+        // 专供 Explorer 双击"未解析链接"时调用（用户 2026-12-05 拍板：把决定权交给用户）。
+        // 这是用户主动在等答案，所以用正常超时（SFTP 15s），不是列目录那 600ms；
+        // 用独立的 provider 实例，不占浏览连接池、不拿 _providerGate —— 一个慢链接
+        // 不该把同一站点的其它浏览请求一起堵住。
+        if (string.Equals(operation, "RESOLVE", StringComparison.Ordinal))
+        {
+            string? rsSite = await reader.ReadLineAsync(token);
+            string? rsPath = await reader.ReadLineAsync(token);
+            if (string.IsNullOrWhiteSpace(rsSite) || string.IsNullOrWhiteSpace(rsPath))
+            {
+                await writer.WriteLineAsync("FAIL: invalid resolve request");
+                return;
+            }
+            try
+            {
+                var conn = FindConnection(rsSite);
+                string verdict = await Task.Run(() =>
+                {
+                    using var probe = ProviderFactory.Create(conn);
+                    var e = probe.Stat(NormalizeRemotePath(rsPath));
+                    if (e is null) return "OK dangling";          // 明确不存在
+                    if (e.SymlinkUnresolved) return "OK unresolved"; // 问了，但还是没答案
+                    return e.IsDirectory ? "OK folder" : "OK file";
+                });
+                Log($"resolve site={rsSite} path='{rsPath}' -> {verdict}");
+                await writer.WriteLineAsync(verdict);
+            }
+            catch (Exception ex)
+            {
+                await writer.WriteLineAsync($"FAIL: {SanitizeBridgeError(ex.Message)}");
+                ProviderFactory.Invalidate(rsSite);
+            }
+            return;
+        }
+
         string? siteName = await reader.ReadLineAsync(token);
         string? path = await reader.ReadLineAsync(token);
         if (!string.Equals(operation, "LIST", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(siteName))
@@ -544,6 +580,8 @@ public sealed class RemoteBridgeService : IDisposable
             var response = await GetListingAsync(siteName, remotePath);
             _status?.ReportSite(siteName, true);      // 能列出内容 = 该站点连接正常
             await writer.WriteAsync(response);
+            // 列表已经交给 Explorer 了，慢链接的"到底是不是目录"放到后台慢慢问（见方法注释）。
+            ScheduleSymlinkResolve(siteName, remotePath, response);
         }
         catch (Exception ex)
         {
@@ -614,17 +652,25 @@ public sealed class RemoteBridgeService : IDisposable
     // ERF preflight warms every path component before the original Explorer
     // window navigates.  Remote mutations send CACHE-CLEAR, so a confirmed
     // write never leaves this cache authoritative.
+    /// <summary>
+    /// 列表缓存的键：规范站点名 + 远程路径。解析不到（不存在/歧义）时退回原名 ——
+    /// 后续 BuildListingAsync 会产出 FAIL，失败从不缓存，所以这个键只是占位。
+    /// 后台补解析也要用它才能改到同一条缓存，所以单独抽出来。
+    /// </summary>
+    private string ListingKey(string siteName, string remotePath)
+    {
+        try
+        {
+            return (FindConnection(siteName, out var canonical) is not null ? canonical : siteName)
+                   + "\0" + remotePath;
+        }
+        catch { return siteName + "\0" + remotePath; }
+    }
+
     private Task<string> GetListingAsync(string siteName, string remotePath)
     {
         // 键用**规范站点名**（配置里的拼写）：大小写同名站点绝不共享缓存条目。
-        // 解析不到（不存在/歧义）时退回原名 —— 后续 BuildListingAsync 会产出 FAIL，
-        // 失败从不缓存，所以这个键只是占位。
-        string key;
-        try
-        {
-            key = (FindConnection(siteName, out var canonical) is not null ? canonical : siteName) + "\0" + remotePath;
-        }
-        catch { key = siteName + "\0" + remotePath; }
+        string key = ListingKey(siteName, remotePath);
         lock (_listingCacheGate)
         {
             var now = DateTimeOffset.UtcNow;
@@ -647,6 +693,99 @@ public sealed class RemoteBridgeService : IDisposable
             }, TaskScheduler.Default);
             return task;
         }
+    }
+
+    // 「这个链接刚问过、问不出来」的记忆：同一个链接连续超时的时候，后台每进一次目录
+    // 都会再开一条连接等 15s，纯属空转。10 分钟内不重复问；挂载恢复后最多等 10 分钟。
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _symlinkProbeCooldown
+        = new(StringComparer.Ordinal);
+    private static readonly TimeSpan SymlinkProbeCooldown = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// 列表里出现"符号链接目标类型没判定出来"的条目时（跟随 STAT 超出 600ms 预算，通常是
+    /// 目标在未挂载/不可达的盘上），在这里用**独立连接**、按正常超时补一次解析。
+    /// 成功就把内存缓存里那几行的"是目录"改回来，并丢掉磁盘快照 —— 用户下次进目录/F5
+    /// 看到的就是正确结果。不主动 SHChangeNotify：刷新时机交给资源管理器，服务不去戳
+    /// 别人的窗口状态（这条路只在极少数慢链接上跑，失败了也静默）。
+    /// </summary>
+    private void ScheduleSymlinkResolve(string siteName, string remotePath, string response)
+    {
+        if (string.IsNullOrEmpty(response)) return;
+        var lines = response.Split('\n');
+        var pending = new List<(int Line, string Path)>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var f = lines[i].TrimEnd('\r').Split('\t');
+            if (f.Length < 14 || !string.Equals(f[0], "ITEM", StringComparison.Ordinal)) continue;
+            if (!string.Equals(f[7], "1", StringComparison.Ordinal)
+                || !string.Equals(f[13], "1", StringComparison.Ordinal)) continue;   // 只补"链接 + 未解析"
+            string parent = f[8];
+            string child = parent.EndsWith("/", StringComparison.Ordinal) ? parent + f[9] : parent + "/" + f[9];
+            pending.Add((i, child));
+        }
+        if (pending.Count == 0) return;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var conn = FindConnection(siteName);
+                using var probe = ProviderFactory.Create(conn);   // 独立实例：不占浏览连接池
+                var resolved = new Dictionary<int, bool>();
+                foreach (var (line, linkPath) in pending)
+                {
+                    string cooldownKey = siteName + "\0" + linkPath;
+                    if (_symlinkProbeCooldown.TryGetValue(cooldownKey, out var last)
+                        && DateTimeOffset.UtcNow - last < SymlinkProbeCooldown) continue;
+                    try
+                    {
+                        var e = probe.Stat(linkPath);   // 这里的 15s 是后台在等，不挡任何人
+                        if (e is null || e.SymlinkUnresolved)
+                        {
+                            _symlinkProbeCooldown[cooldownKey] = DateTimeOffset.UtcNow;
+                            continue;
+                        }
+                        resolved[line] = e.IsDirectory;
+                        _symlinkProbeCooldown.TryRemove(cooldownKey, out _);
+                    }
+                    catch { _symlinkProbeCooldown[cooldownKey] = DateTimeOffset.UtcNow; }
+                }
+                if (resolved.Count == 0) return;
+
+                foreach (var pair in resolved)
+                {
+                    var f = lines[pair.Key].TrimEnd('\r').Split('\t');
+                    f[6] = pair.Value ? "1" : "0";
+                    f[13] = "0";
+                    lines[pair.Key] = string.Join('\t', f) + "\r";
+                }
+                string updated = string.Join('\n', lines);
+
+                string key = ListingKey(siteName, remotePath);
+                lock (_listingCacheGate)
+                {
+                    if (_listingCache.ContainsKey(key))
+                        _listingCache[key] = new ListingCacheEntry(
+                            Task.FromResult(updated), DateTimeOffset.UtcNow + CompletedListingCacheLifetime);
+                }
+                // 写回磁盘快照：下次 erf: 直达的首屏可以直接用这份（目录位已经修正），
+                // 如果只是删掉，下次又会重新 LIST、再退化一次，白问。
+                using (var db = OpenCacheDb())
+                    StoreBridgeListing(db, FindCanonicalName(siteName), remotePath, updated);
+                Log($"symlink resolve done site={siteName} path='{remotePath}' n={resolved.Count}");
+            }
+            catch (Exception ex)
+            {
+                Log($"symlink resolve skipped site={siteName} path='{remotePath}': {SanitizeBridgeError(ex.Message)}");
+            }
+        });
+    }
+
+    /// <summary>站点名规范化（缓存表里存的是配置里的拼写，大小写必须一致才能改到那一行）。</summary>
+    private string FindCanonicalName(string siteName)
+    {
+        try { return FindConnection(siteName, out var canonical) is not null ? canonical : siteName; }
+        catch { return siteName; }
     }
 
     private async Task<string> DeleteAsync(string siteName, string requestedPath, bool recursive)

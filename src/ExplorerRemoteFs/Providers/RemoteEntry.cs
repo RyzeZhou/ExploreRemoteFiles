@@ -12,6 +12,12 @@ public sealed class RemoteEntry
     /// <summary>符号链接且**目标不存在**（断链/悬空）。跟随 stat 失败时置真。
     /// 断链没有内容可下载，扫描清单应跳过（计跳过而非失败），否则整单被记 fail。</summary>
     public bool SymlinkDangling { get; init; }
+
+    /// <summary>符号链接但**没能在预算内判定目标类型**（跟随 stat 超时，通常是目标在
+    /// 未挂载/不可达的盘上）。与 <see cref="SymlinkDangling"/> 不同：那是明确不存在，
+    /// 这是"不知道"。列目录时先退化为文件立即出屏，后台再补一次解析；
+    /// 用户双击时由前端提示"可能悬空，是否继续解析"。</summary>
+    public bool SymlinkUnresolved { get; init; }
     public bool IsFile => !IsDirectory;
 
     /// <summary>POSIX 模式字符串，如 "drwxr-xr-x"；服务器不支持时为空。</summary>

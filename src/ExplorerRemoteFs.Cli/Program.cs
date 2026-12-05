@@ -65,6 +65,9 @@ switch (argv[0].ToLowerInvariant())
     case "stat":
         CmdStat(argv);
         break;
+    case "resolve":
+        CmdResolve(argv);
+        break;
     case "delete":
         CmdDelete(argv);
         break;
@@ -131,6 +134,7 @@ static void PrintUsage()
           show                  Show configured connections
           pipe <name> <path>    Pipe-format listing (tab-separated, for C++ bridge)
           stat <name> <path>    Pipe-format ITEM line for ONE path (no parent listing)
+          resolve <name> <path> Follow a symlink: folder | file | dangling | unresolved
           delete <name> <path>  Delete remote file/dir
           rename <name> <old> <new>  Rename/move remote item
           mkdir <name> <path>   Create remote directory
@@ -273,6 +277,32 @@ static void CmdStat(string[] args)
             int slash = trimmed.LastIndexOf('/');
             Console.Write(BridgeFormat.ItemLine(e, slash > 0 ? trimmed[..slash] : "/"));
         }
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"FAIL: {ex.Message}");
+        ProviderFactory.Invalidate(conn.Name);
+        Environment.Exit(2);
+    }
+}
+
+// resolve：跟随符号链接问"目标是目录、文件，还是问不出来"。
+// 与 stat 的区别：stat 只回一行 ITEM（不区分"断链"和"没问出来"），resolve 回一个明确裁决，
+// 给双击悬空链接的交互用，也方便排障时确认 600ms 预算到底够不够。
+// 输出：folder / file / dangling / unresolved（退出码 0）；连不上或异常 → FAIL + 2。
+static void CmdResolve(string[] args)
+{
+    if (args.Length < 3) { PrintUsage(); return; }
+    var conn = Find(args[1]);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    try
+    {
+        var fs = ProviderFactory.Get(conn);
+        var e = fs.Stat(args[2]);   // Stat 用正常超时（15s），这是"用户主动在等"
+        string verdict = e is null ? "dangling"
+            : e.SymlinkUnresolved ? "unresolved"
+            : e.IsDirectory ? "folder" : "file";
+        Console.WriteLine($"{verdict}\t{sw.ElapsedMilliseconds}ms\t{args[2]}");
     }
     catch (Exception ex)
     {
