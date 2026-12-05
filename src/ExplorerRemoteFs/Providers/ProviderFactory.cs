@@ -66,6 +66,23 @@ public static class ProviderFactory
             : new FtpFileSystem(config);
     }
 
+    /// <summary>为**传输**创建独立的 provider 实例（2026-12-05 用户拍板：传输不要被浏览影响）。
+    ///
+    /// 与 <see cref="Create"/> 的区别只在**超时预算**：FTP 走传输档（大目录 LIST 用
+    /// FtpTransferTimeoutSeconds，默认 120s；浏览仍 15s）。错误语义的严格/宽容不靠这个入口，
+    /// 由调用路径决定（传输用 ListStrict，浏览用 List）——这里只是把"连接跑多快算超时"分开。
+    /// </summary>
+    public static IRemoteFileSystem CreateForTransfer(ConnectionConfig config)
+    {
+        if (config.Type.Equals("wsl", StringComparison.OrdinalIgnoreCase))
+            return new WslFileSystem(config);
+        if (config.Type.Equals("erf", StringComparison.OrdinalIgnoreCase))
+            return new ErfFileSystem(config);
+        return config.Type.StartsWith("sftp", StringComparison.OrdinalIgnoreCase)
+            ? new SftpFileSystem(config)
+            : new FtpFileSystem(config, transferProfile: true);
+    }
+
     /// <summary>移除并释放池中连接（连接失败 / 用户修改配置后调用）。</summary>
     public static void Invalidate(string name)
     {

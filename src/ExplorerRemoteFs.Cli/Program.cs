@@ -446,10 +446,14 @@ static void CmdGetR(string[] args)
     string localDir = args[3];
     try
     {
-        var fs = ProviderFactory.Get(conn);
+        // 传输档实例：与浏览分开超时预算（FTP 大目录 LIST 用 FtpTransferTimeoutSeconds）。
+        using var fs = ProviderFactory.CreateForTransfer(conn);
+        fs.EnsureConnected();
         var files = new List<(string Remote, string Rel, long Size)>();
         var dirs = new List<string>();
-        ScanTree(fs, remoteDir, "", files, dirs, 0);
+        // 严格扫描：列举失败的目录会被记下来（旧实现 catch{return;} 直接吞掉整棵子树）。
+        var scanFailures = new List<string>();
+        ScanTree(fs, remoteDir, "", files, dirs, scanFailures, 0);
         long total = 0;
         foreach (var f in files) total += f.Size;
         JobReporter.Note($"getr scan {remoteDir}: {files.Count} files, {dirs.Count} dirs, {total} bytes");
@@ -469,6 +473,15 @@ static void CmdGetR(string[] args)
         }
         DownloadTreeTracked(fs, conn.Name, remoteDir, treeRoot, files, total);
         Console.WriteLine($"GETR: {remoteDir} -> {localDir} ({files.Count} files)");
+
+        // 有目录列举失败 = 整棵子树没下载。必须明确报失败并非零退出，
+        // 否则上层会把"部分下载"当成"完成"（2026-12-05 静默截断的入口之一）。
+        if (scanFailures.Count > 0)
+        {
+            Console.Error.WriteLine($"FAIL: {scanFailures.Count} 个目录列举失败，其子树未下载：");
+            foreach (string f in scanFailures.Take(10)) Console.Error.WriteLine($"  {f}");
+            Environment.Exit(2);
+        }
     }
     catch (Exception ex)
     {
@@ -480,19 +493,31 @@ static void CmdGetR(string[] args)
 
 /// <summary>Depth-limited recursive listing (relative paths use '/').</summary>
 static void ScanTree(IRemoteFileSystem fs, string remoteDir, string relDir,
-                     List<(string Remote, string Rel, long Size)> files, List<string> dirs, int depth)
+                     List<(string Remote, string Rel, long Size)> files, List<string> dirs,
+                     List<string> scanFailures, int depth)
 {
     if (depth > 32) return;
     IReadOnlyList<RemoteEntry> entries;
-    try { entries = fs.List(remoteDir); }
-    catch { return; }
+    try
+    {
+        // 传输语义：用 ListStrict（失败会抛），不再用浏览版 List —— 后者会把 FTP 的
+        // IOException 吞成空列表，导致这棵子树"看起来是空的"而静默漏掉（2026-12-05）。
+        entries = fs.ListStrict(remoteDir);
+    }
+    catch (OperationCanceledException) { throw; }
+    catch (Exception ex)
+    {
+        // 记下这个目录后继续其它分支；CmdGetR 结束时据此报失败（非零退出）。
+        scanFailures.Add($"{remoteDir}: {ex.Message}");
+        return;
+    }
     foreach (var e in entries)
     {
         string rel = relDir.Length == 0 ? e.Name : relDir + "/" + e.Name;
         if (e.IsDirectory && !e.IsSymlink)
         {
             dirs.Add(rel);
-            ScanTree(fs, e.Path, rel, files, dirs, depth + 1);
+            ScanTree(fs, e.Path, rel, files, dirs, scanFailures, depth + 1);
         }
         else if (e.IsSymlink && e.SymlinkDangling)
         {
@@ -701,7 +726,7 @@ static void CmdGetTreeIntegrated(string[] args)
 {
     if (args.Length < 4) { Console.Error.WriteLine("gettreei <name> <remote> <localdir>"); return; }
     var conn = Find(args[1]);
-    using var fs = ProviderFactory.Create(conn);
+    using var fs = ProviderFactory.CreateForTransfer(conn);
     fs.EnsureConnected();
     if (fs is not ITreeTransfer tt) { Console.Error.WriteLine("gettreei 仅适用于 erf 站点"); Environment.Exit(2); return; }
     var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -739,7 +764,8 @@ static void CmdGet(string[] args)
     var conn = Find(args[1]);
     try
     {
-        var fs = ProviderFactory.Get(conn);
+        using var fs = ProviderFactory.CreateForTransfer(conn);
+        fs.EnsureConnected();
         DownloadTracked(fs, conn.Name, args[2], args[3]);
         Console.WriteLine($"GET: {args[2]} -> {args[3]}");
     }
@@ -886,7 +912,8 @@ static void CmdPut(string[] args)
     var conn = Find(args[1]);
     try
     {
-        var fs = ProviderFactory.Get(conn);
+        using var fs = ProviderFactory.CreateForTransfer(conn);
+        fs.EnsureConnected();
         UploadTracked(fs, conn.Name, args[2], args[3]);
         Console.WriteLine($"PUT: {args[2]} -> {args[3]}");
     }

@@ -825,7 +825,8 @@ public sealed class RemoteBridgeService : IDisposable
             // the UI thread, and never let a throwing registration escape.
             task = _transfers?.BeginManagedTask("download", siteName, fileName, remote,
                 () => System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { cancellation.Cancel(); } catch { } }), batchId);
-            using var fs = ProviderFactory.Create(connection);
+            // 传输档：与浏览分开超时预算（2026-12-05）。浏览实例仍在 LIST 路径里走池。
+            using var fs = ProviderFactory.CreateForTransfer(connection);
             await Task.Run(() =>
             {
                 using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
@@ -980,7 +981,7 @@ public sealed class RemoteBridgeService : IDisposable
             var fileName = System.IO.Path.GetFileName(localPath);
             task = _transfers?.BeginManagedTask("upload", siteName, fileName, remote,
                 () => System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { cancellation.Cancel(); } catch { } }), batchId);
-            using var fs = ProviderFactory.Create(connection);
+            using var fs = ProviderFactory.CreateForTransfer(connection);
             await Task.Run(() =>
             {
                 using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
@@ -1059,7 +1060,7 @@ public sealed class RemoteBridgeService : IDisposable
             task = _transfers?.BeginManagedTask("upload", siteName, folderName, remote,
                 () => System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { cancellation.Cancel(); } catch { } }), batchId);
             _transfers?.UpdateManagedTask(task!, 0, 0, Ui.IsEnglish ? "Scanning local folder" : "正在扫描本地目录");
-            using var fs = ProviderFactory.Create(connection);
+            using var fs = ProviderFactory.CreateForTransfer(connection);
             await Task.Run(() =>
             {
                 using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
@@ -1185,7 +1186,7 @@ public sealed class RemoteBridgeService : IDisposable
             var downloadRoot = System.IO.Path.Combine(localRoot, folderName);
             task = _transfers?.BeginManagedTask("download", siteName, folderName, remote,
                 () => System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { cancellation.Cancel(); } catch { } }), batchId);
-            using var fs = ProviderFactory.Create(connection);
+            using var fs = ProviderFactory.CreateForTransfer(connection);
             await Task.Run(() =>
             {
                 using var gate = SiteGate.Acquire(siteName, cancellation.Token);   // 站点级并发上限
@@ -1212,7 +1213,8 @@ public sealed class RemoteBridgeService : IDisposable
                 else
                 {
                 var files = new List<(string Remote, string Local)>();
-                CollectRemoteFiles(fs, remote, downloadRoot, files, cancellation.Token);
+                // 严格枚举：拿不到的目录会被记下来（而不是被当成空目录），最终计入任务失败。
+                var listFailures = CollectRemoteFiles(fs, remote, downloadRoot, files, cancellation.Token);
                 int total = files.Count;
                 job.Done = 0; job.Total = total;
                 if (task is not null) task.ProgressInFiles = true;   // 目录任务：进度单位=文件数（K=千文件）
@@ -1243,6 +1245,9 @@ public sealed class RemoteBridgeService : IDisposable
                     {
                         dlFail.Increment();
                         Log($"fetchdir item failed id='{job.Id}' remote='{file.Remote}' exception='{SanitizeBridgeError(ex.ToString())}'");
+                        // 单文件失败此前只写 rfs-tasks.log，诊断页看不到——补上高可读性记录。
+                        DiagnosticLog.Failure("fetchdir-item", siteName, "download", file.Remote, ex,
+                            ("任务ID", job.Id), ("本地目标", file.Local), ("批次", batchId));
                         return false;
                     }
                 }, _ =>
@@ -1254,6 +1259,18 @@ public sealed class RemoteBridgeService : IDisposable
                             Ui.IsEnglish ? $"{done} / {total} files" : $"{done} / {total} 个文件");
                 });
                 downloaded = dlOk.Value; failed = dlFail.Value;
+
+                // 列举失败 = 整棵子树没拿到，必须计入失败，否则就是"目录建了文件没下还报成功"。
+                if (listFailures.Count > 0)
+                {
+                    failed += listFailures.Count;
+                    string detail = string.Join(" | ", listFailures.Take(20));
+                    Log($"fetchdir list failed id='{job.Id}' site='{siteName}' dirs={listFailures.Count} detail='{SanitizeBridgeError(detail)}'");
+                    DiagnosticLog.FailureText("fetchdir-list", siteName, "download", remote,
+                        $"{listFailures.Count} 个目录列举失败（整棵子树未下载）: {detail}",
+                        ("任务ID", job.Id), ("失败目录数", listFailures.Count.ToString()),
+                        ("已下文件", downloaded.ToString()), ("计划文件", total.ToString()), ("批次", batchId));
+                }
                 }
             }, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
@@ -1281,18 +1298,49 @@ public sealed class RemoteBridgeService : IDisposable
     }
     /// <summary>把远程目录树摊平成 (远程, 本地) 文件列表；本地目录顺手建出来。
     /// 符号链接当叶项目处理（不跟随目标），与 DELETE 的规则一致。</summary>
-    private static void CollectRemoteFiles(IRemoteFileSystem fs, string remoteDir, string localDir,
-                                           List<(string Remote, string Local)> outFiles, CancellationToken token)
+    /// <summary>递归枚举远程目录树（**传输语义**）。返回列举失败的目录清单。
+    ///
+    /// 2026-12-05 根因修复：旧实现调用浏览版 <c>fs.List</c>，FTP 会把 IOException 吞成
+    /// 空列表 → 递归到那一层就静默截断整棵子树，而目录已在递归开头建好，于是用户看到
+    /// "目录建了、文件没下、任务还成功"。现在改用 <c>ListStrict</c>，并在本层失败时
+    /// **记下失败目录后继续**（不整体中断），由调用方把失败计入任务状态，做到"部分完成不报成功"。
+    /// </summary>
+    private static List<string> CollectRemoteFiles(IRemoteFileSystem fs, string remoteDir, string localDir,
+                                                   List<(string Remote, string Local)> outFiles, CancellationToken token)
+    {
+        var listFailures = new List<string>();
+        CollectRemoteFilesCore(fs, remoteDir, localDir, outFiles, listFailures, token);
+        return listFailures;
+    }
+
+    private static void CollectRemoteFilesCore(IRemoteFileSystem fs, string remoteDir, string localDir,
+                                               List<(string Remote, string Local)> outFiles,
+                                               List<string> listFailures, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         System.IO.Directory.CreateDirectory(localDir);
-        foreach (var entry in fs.List(remoteDir))
+
+        IReadOnlyList<ExplorerRemoteFs.Providers.RemoteEntry> entries;
+        try
+        {
+            // 严格列举：真失败会抛（FTP 已重连重试一次），绝不返回空冒充空目录。
+            entries = fs.ListStrict(remoteDir);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // 这一层拿不到 → 记下目录后继续其它分支，最终任务会因 listFailures 非空而报失败。
+            listFailures.Add($"{remoteDir}: {ex.Message}");
+            return;
+        }
+
+        foreach (var entry in entries)
         {
             if (entry.Name is "." or "..") continue;
             var childRemote = remoteDir.TrimEnd('/') + "/" + entry.Name;
             var childLocal = System.IO.Path.Combine(localDir, entry.Name);
             if (entry.IsDirectory && !entry.IsSymlink)
-                CollectRemoteFiles(fs, childRemote, childLocal, outFiles, token);
+                CollectRemoteFilesCore(fs, childRemote, childLocal, outFiles, listFailures, token);
             else if (entry.IsDirectory)
                 System.IO.Directory.CreateDirectory(childLocal);   // 符号链接目录：建个空目录占位
             else if (entry.IsSymlink && entry.SymlinkDangling)

@@ -71,6 +71,15 @@ public sealed class ConnectionConfig
     /// </summary>
     public int? SftpTransferTimeoutSeconds { get; set; }
 
+    /// <summary>
+    /// FTP 传输连接（整目录递归枚举 + 批量下载专用）的读取超时秒数；null = 默认 120 秒。
+    /// 2026-12-05 与 SftpTransferTimeoutSeconds 同一动机，但针对 FTP 的另一个坑：
+    /// 浏览连接用 15s 快速失败是对的，可它同时被递归下载复用 —— 大目录一次 LIST
+    /// 超过 15s 就抛 IOException，而旧实现把它吞成空列表，整棵子树静默丢失
+    /// （用户现象：目录建了、文件没下、诊断无异常）。传输档给足预算，浏览仍 15s。
+    /// </summary>
+    public int? FtpTransferTimeoutSeconds { get; set; }
+
     public int EffectivePort => Port ?? (IsSshType ? 22 : 21);
 
     /// <summary>基于 SSH 的协议（sftp* / erf）：默认端口 22，具备 SSH shell 通道。</summary>

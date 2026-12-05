@@ -19,8 +19,22 @@ public interface IRemoteFileSystem : IDisposable
     /// <summary>确保已连接（连接池复用场景下可能已连接）。</summary>
     void EnsureConnected();
 
-    /// <summary>列出目录内容（不含 . 和 ..）。</summary>
+    /// <summary>列出目录内容（不含 . 和 ..）。**浏览语义**：允许为"不打扰用户"而宽容
+    /// （读不到时返回空、由浏览入口负责提示），不要用它做传输的目录枚举。</summary>
     IReadOnlyList<RemoteEntry> List(string path);
+
+    /// <summary>严格列举：**传输专用**（整目录下载/上传的递归枚举）。
+    ///
+    /// 与 <see cref="List"/> 的分工是刻意分开的（2026-12-05 用户拍板）：
+    /// 浏览要求"快、不卡、可降级"，传输要求"要么真实完整、要么明确失败"。
+    /// 两者共用同一个宽容实现，就会出现"目录建了、文件没下、任务还显示成功"
+    /// 的静默截断（FTP 曾把 IOException 吞成空列表）。
+    ///
+    /// 约定：**真失败必须抛出**，只允许"路径确实不存在"返回空。默认实现回落
+    /// <see cref="List"/>——SFTP/WSL/ERF 的 List 本就只吞"路径不存在"，已符合；
+    /// FTP 覆写为"断连重连重试一次、仍失败抛出"。
+    /// </summary>
+    IReadOnlyList<RemoteEntry> ListStrict(string path) => List(path);
 
     /// <summary>取**单个**条目的属性，不列整个目录 —— 同步扫描需要的只是"这个名字现在的属性"，
     /// 为了一个名字去列一整目录在远程是纯浪费。目标不存在时返回 null（与 List 的"不存在"一致）。</summary>

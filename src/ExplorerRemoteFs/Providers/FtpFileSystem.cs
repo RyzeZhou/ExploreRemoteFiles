@@ -12,9 +12,16 @@ public sealed class FtpFileSystem : IRemoteFileSystem
     private readonly ConnectionConfig _config;
     private FtpClient? _client;
 
-    public FtpFileSystem(ConnectionConfig config)
+    /// <summary>传输档标记：true = 这个实例专供传输（整目录递归枚举 + 批量下载）。
+    /// 与浏览实例的唯一差别是**超时预算**——浏览要快速失败（15s），传输允许慢
+    /// （大目录一次 LIST 可能几十秒）。语义上的严格/宽容由 ListList 与 ListStrict 区分，
+    /// 不靠这个标记（2026-12-05 用户拍板：传输不要被浏览的宽容策略影响）。</summary>
+    private readonly bool _transferProfile;
+
+    public FtpFileSystem(ConnectionConfig config, bool transferProfile = false)
     {
         _config = config;
+        _transferProfile = transferProfile;
     }
 
     public string DisplayName => $"{_config.Type.ToUpperInvariant()} {_config.Username}@{_config.Host}:{_config.EffectivePort}";
@@ -30,7 +37,11 @@ public sealed class FtpFileSystem : IRemoteFileSystem
             Config =
             {
                 ConnectTimeout = 10_000,
-                ReadTimeout = 15_000,
+                // 浏览 15s 快速失败；传输档给足预算（大目录 LIST / 慢盘），可用站点配置
+                // FtpTransferTimeoutSeconds 覆盖，未配置时默认 120s。
+                ReadTimeout = _transferProfile
+                    ? (_config.FtpTransferTimeoutSeconds ?? 120) * 1000
+                    : 15_000,
                 DataConnectionConnectTimeout = 10_000
             }
         };
@@ -52,27 +63,70 @@ public sealed class FtpFileSystem : IRemoteFileSystem
         Utils.ShellLog.Write($"FTP connected: {DisplayName}; encoding={_client.Encoding.WebName}");
     }
 
+    /// <summary>浏览语义：宽容。读不到就返回空（浏览入口会把 FAIL 提示给 Explorer）。
+    /// **不要用它做传输的目录枚举** —— 传递失败会被当成空目录，见 <see cref="ListStrict"/>。</summary>
     public IReadOnlyList<RemoteEntry> List(string path)
     {
         EnsureConnected();
         if (_client is null) return Array.Empty<RemoteEntry>();
-
-        var result = new List<RemoteEntry>();
-        FtpListItem[] items;
         try
         {
-            // ForceList：MLSD 不携带 unix.mode/owner/group fact，必须用 LIST 才能拿到 Unix 权限。
-            // AllFiles：FluentFTP 默认过滤 . 开头的隐藏文件；FTP 服务器（如 pyftpdlib）LIST 会
-            // 返回它们，Linux 语义下必须显示（与 WSL \\wsl$ 行为一致）。
-            items = _client.GetListing(path, FtpListOption.ForceList | FtpListOption.AllFiles);
+            return ListCore(path, _client);
         }
         catch (System.IO.IOException ex)
         {
-            Utils.ShellLog.Write($"FTP List failed {path}: {ex.Message}");
-            return result;
+            // 保留原先"浏览不打扰"的行为，但把日志写清楚是浏览语义。
+            Utils.ShellLog.Write($"FTP List(浏览) failed {path}: {ex.Message}");
+            return Array.Empty<RemoteEntry>();
         }
+    }
+
+    /// <summary>传输语义：严格。断连重连重试一次，仍失败**必须抛出**，绝不返回空列表冒充空目录。
+    /// 这是 2026-12-05"目录建了、文件没下、诊断还没异常"的根因修复：旧实现把 IOException
+    /// 吞成空列表，递归到那一层就静默截断整棵子树。</summary>
+    public IReadOnlyList<RemoteEntry> ListStrict(string path)
+    {
+        EnsureConnected();
+        if (_client is null) throw new System.IO.IOException("FTP 客户端未连接");
+        try
+        {
+            return ListCore(path, _client);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception first)
+        {
+            // 捕获范围必须宽：FluentFTP 的读超时抛的是 **TimeoutException**（不是 IOException），
+            // 连接被重置才走 IOException。只看 IOException 会让超时直接穿透、连重连都做不到。
+            // IsConnected 会滞后（socket 早断了标志还是 true），所以主动断开重连再试一次。
+            Utils.ShellLog.Write($"FTP List(传输) 首次失败 {path}: {first.GetType().Name}: {first.Message}；重连后重试一次");
+            try { _client.Disconnect(); } catch { }
+            try { EnsureConnected(); } catch { }
+            if (_client is null) throw new System.IO.IOException($"FTP 列举失败 {path}: 重连后仍无连接", first);
+            try
+            {
+                return ListCore(path, _client);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception second)
+            {
+                throw new System.IO.IOException(
+                    $"FTP 列举失败 {path}（已重连重试一次）: {second.GetType().Name}: {second.Message}", second);
+            }
+        }
+    }
+
+    /// <summary>真正干活的部分：**不吞异常**。出口语义（宽容/严格）由 List / ListStrict 各自决定。
+    /// client 由调用方传入，是为了重连重试后能用**新的** client 实例。</summary>
+    private IReadOnlyList<RemoteEntry> ListCore(string path, FtpClient client)
+    {
+        // ForceList：MLSD 不携带 unix.mode/owner/group fact，必须用 LIST 才能拿到 Unix 权限。
+        // AllFiles：FluentFTP 默认过滤 . 开头的隐藏文件；FTP 服务器（如 pyftpdlib）LIST 会
+        // 返回它们，Linux 语义下必须显示（与 WSL \\wsl$ 行为一致）。
+        FtpListItem[] items = client.GetListing(path, FtpListOption.ForceList | FtpListOption.AllFiles);
 
         EnsureServerOffset(items);
+
+        var result = new List<RemoteEntry>();
 
         // 链接指向目录时 LIST 给的是**链接自身**（lstat 语义）→ 会被显示成"没有扩展名的文件"：
         // 没有 SFGAO_FOLDER、类型走文件分支、图标按扩展名。
