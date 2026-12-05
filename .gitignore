@@ -49,3 +49,4 @@ tmp/
 
 # Codex 处理器原型：请求记录含主机别名与远程路径，绝不入库
 scripts/codex-handler-probe.jsonl
+scripts/codex-handler-probe.py
