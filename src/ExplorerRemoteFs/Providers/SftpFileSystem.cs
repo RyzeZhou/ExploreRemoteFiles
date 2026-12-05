@@ -23,6 +23,15 @@ public sealed class SftpFileSystem : IRemoteFileSystem
     private readonly ConnectionConfig _config;
     private readonly object _metaLock = new();
     private readonly object _xferLock = new();
+
+    /// <summary>
+    /// 判定"符号链接是不是目录"时的跟随 STAT 上限。正常链接几毫秒就回来；目标在
+    /// 另一块盘、或挂在不可达的挂载点上时会一直等到 OperationTimeout（15s），
+    /// 把整次列目录拖成 20 秒（2026-12-05 实测：AIprotein/冷盘归档 = 19.7s，
+    /// 同目录普通文件 0.37s）。1.5s 拿不到就按"坏链接"处理，宁图标不精确，
+    /// 也不让一个链接卡死整个文件夹。
+    /// </summary>
+    private static readonly TimeSpan SymlinkProbeTimeout = TimeSpan.FromMilliseconds(1500);
     private SftpClient? _client;
     private SftpClient? _xferClient;
 
@@ -115,8 +124,31 @@ public sealed class SftpFileSystem : IRemoteFileSystem
                     // 图标按扩展名查（用户 2026-10-11 报的现象）。Explorer 与 WinSCP 的语义都是
                     // **跟随目标**，所以这里对链接补一次 stat（SSH_FXP_STAT 跟随符号链接）。
                     // 只有链接多这一趟往返，普通条目一次 LIST 就够。
-                    try { isDir = _client.GetAttributes(f.FullName).IsDirectory; }
+                    //
+                    // 但跟随可能极慢（见 SymlinkProbeTimeout 的注释）：单独用短超时；一旦超时，
+                    // 那条请求可能还挂在服务端，继续复用连接会让**下一个**请求读到迟到的响应
+                    // （序号错位），所以干脆丢弃并重连 —— 0.3s 的代价换整个目录能立刻打开。
+                    var savedTimeout = _client.OperationTimeout;
+                    try
+                    {
+                        _client.OperationTimeout = SymlinkProbeTimeout;
+                        isDir = _client.GetAttributes(f.FullName).IsDirectory;
+                    }
+                    catch (SshOperationTimeoutException)
+                    {
+                        dangling = true;   // 目标不可达/极慢：按坏链接处理，不阻塞列表
+                        try { _client.Dispose(); } catch { }
+                        _client = null;
+                        try { EnsureConnected(); } catch { /* 重连失败：后面的条目回落数字 owner */ }
+                    }
                     catch { dangling = true; /* 断链：保持"文件"，与 Windows 显示坏链接的口径一致 */ }
+                    finally
+                    {
+                        if (_client is not null)
+                        {
+                            try { _client.OperationTimeout = savedTimeout; } catch { }
+                        }
+                    }
                 }
                 result.Add(new RemoteEntry
                 {

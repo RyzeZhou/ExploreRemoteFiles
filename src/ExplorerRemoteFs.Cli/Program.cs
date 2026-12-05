@@ -9,14 +9,29 @@ using ExplorerRemoteFs.Utils;
 //   dotnet run -- test <name>             连接测试
 //   dotnet run -- show                    显示已配置连接
 
-// The native Shell extension reads the redirected pipe as UTF-8.
-// Guarded: as a WinExe (no console, launched by the shell open verb) the
-// setters throw 'invalid handle'; .NET already defaults to UTF-8 when stdout
-// is redirected, so a failure here is harmless.
-try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { }
+var argv = Environment.GetCommandLineArgs().Skip(1).ToArray();
+
+// 机器格式（pipe / stat）的输出**必须**是 UTF-8：C++ Shell 桥的 FtpParseBridgeItems
+// 按 MultiByteToWideChar(CP_UTF8) 解，字节不对就整名字变成 U+FFFD（Explorer 里显示成 �）。
+//
+// 原来只写了 Console.OutputEncoding = UTF8，并注释"stdout 被重定向时 .NET 默认 UTF-8" ——
+// 这条假设是错的，2026-12-05 实测：重定向（C++ 通过管道读）时该设置落到控制台代码页，
+// 中文系统就是 CP936，于是"草稿"写成 B2DD B8E5（GBK），到 Explorer 全变替换符。
+// 而且无控制台的 WinExe 场景下这个 setter 还会抛异常被 catch 吞掉，等于没设。
+//
+// 所以这里不再依赖 Console.OutputEncoding，直接换掉 stdout/stderr 的 StreamWriter 编码。
+// 人看的命令（list/show/test）保持跟随控制台代码页，中文在 CMD/PowerShell 里照常显示。
+bool machineFormat = argv.Length > 0
+    && (string.Equals(argv[0], "pipe", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(argv[0], "stat", StringComparison.OrdinalIgnoreCase));
+if (machineFormat)
+{
+    var utf8 = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(), utf8, 8192) { AutoFlush = true });
+    Console.SetError(new System.IO.StreamWriter(Console.OpenStandardError(), utf8, 4096) { AutoFlush = true });
+}
 try { Console.InputEncoding = new System.Text.UTF8Encoding(false); } catch { }
 
-var argv = Environment.GetCommandLineArgs().Skip(1).ToArray();
 if (argv.Length == 0) { PrintUsage(); return; }
 
 // 2026-11-28（任务板 TASK-2026-11-17-01 方案 A）：CLI 接受 erfwrt: scheme 前缀，
